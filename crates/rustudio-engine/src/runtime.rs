@@ -7690,9 +7690,14 @@ impl Runtime {
                 store_prop(lua, inst.0, canon, v)
             })?,
         )?;
+        // The in-game quality UserGameSettings starts with (Android: Manual 1).
+        if let Some(level) = rustudio_core::rustudio_settings::default_play_quality() {
+            g.set("__rs_default_quality", level as i64)?;
+        }
         lua.load(include_str!("library.luau"))
             .set_name("=rustudio.library")
             .call::<()>((rs_create, rs_fire))?;
+        g.set("__rs_default_quality", Value::Nil)?;
         g.set("__rs_call_action", Value::Nil)?;
         // UserGameSettings' values, for its property hooks (domains/services).
         lua.set_named_registry_value("rs_user_game_settings", g.get::<Table>("__rs_user_game_settings")?)?;

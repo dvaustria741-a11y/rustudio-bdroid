@@ -111,7 +111,9 @@ local ugs_values = {
     TouchMovementMode = Enum.TouchMovementMode.Default,
     ControlMode = Enum.ControlMode.MouseLockSwitch,
     RotationType = Enum.RotationType.MovementRelative,
-    SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel10,
+    -- (the host sets __rs_default_quality: Android starts at Manual 1)
+    SavedQualityLevel = (__rs_default_quality and Enum.SavedQualitySetting["QualityLevel" .. tostring(__rs_default_quality)])
+        or Enum.SavedQualitySetting.QualityLevel10,
     GraphicsQualityLevel = 0,
     QualityResetLevel = 0,
     FramerateCap = 0,

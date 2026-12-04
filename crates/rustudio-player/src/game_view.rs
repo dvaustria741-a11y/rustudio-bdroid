@@ -2642,6 +2642,13 @@ impl Game {
             (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
                 .then(|| self.automatic_quality.profile())
         };
+        // Android: Manual means Manual 1 (level 2 of the profile table, as
+        // SavedQualityLevel 1 is in play), in the editor too, not the
+        // unrestricted top profile a manual setting otherwise draws with.
+        #[cfg(target_os = "android")]
+        if prof.is_none() && rustudio_core::rustudio_settings::performance_value("quality") == "manual" {
+            prof = Some(rustudio_render::quality::Profile::at(2));
+        }
         // On WASM:
         // - Mobile caps automatic quality at level 3 to stay under iOS Safari's
         //   per-tab Jetsam memory limit.
