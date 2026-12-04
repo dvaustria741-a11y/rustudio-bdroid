@@ -1,0 +1,1598 @@
+//! Explorer: the instance tree, as Studio's (checks/ui/studio/explorer-*.png):
+//! siblings in Studio's order (ReflectionMetadata ExplorerOrder, then name),
+//! selection with Ctrl / Shift-click and the arrow keys, rename (F2), drag
+//! and drop with an above / into / below indicator (several objects at once,
+//! auto-scroll at the edges, auto-expand on hover), a "+" on the hovered row
+//! that opens Insert Object for that object, and Studio's context menu.
+
+use std::collections::HashSet;
+use rustudio_core::time::Instant;
+
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use rbx_dom_weak::types::Ref;
+
+use crate::app::Editor;
+use rustudio_core::doc::{DocKind, Document};
+use crate::icons;
+use rustudio_engine::theme;
+
+const ROW_H: f32 = 20.0;
+const MOBILE_ROW_H: f32 = 28.0;
+const INDENT: f32 = 14.0;
+
+#[inline]
+fn explorer_row_h() -> f32 {
+    if rustudio_core::rustudio_settings::mobile_ui() {
+        MOBILE_ROW_H
+    } else {
+        ROW_H
+    }
+}
+/// Hovering a collapsed row this long while dragging expands it.
+const AUTO_EXPAND_S: f32 = 0.6;
+/// Dragging within this many points of the list's top or bottom scrolls it.
+const AUTO_SCROLL_EDGE: f32 = 24.0;
+
+#[derive(Clone)]
+struct DragSelect {
+    start_idx: usize,
+    last_idx: usize,
+    selecting: bool,
+    base_selection: Vec<Ref>,
+    origin: Pos2,
+    active: bool,
+}
+
+#[derive(Default)]
+pub struct ExplorerState {
+    pub expanded: HashSet<Ref>,
+    pub renaming: Option<(Ref, String)>,
+    /// Select the entire name on the first frame the rename TextEdit is drawn.
+    rename_select_all: bool,
+    /// Frames after starting a rename during which focus-loss/outside-press
+    /// checks are suppressed so touch buttons don't immediately commit/cancel.
+    rename_grace: u8,
+    /// Touch multi-select mode (mobile Explorer header toggle): tapping toggles
+    /// rows and dragging in the left third drag-selects without scrolling.
+    pub multi_select: bool,
+    drag_select: Option<DragSelect>,
+    pub filter: String,
+    pub scroll_to: Option<Ref>,
+    anchor: Option<Ref>,
+    /// Scroll offset and visible height from the last frame.
+    offset: f32,
+    view_h: f32,
+    /// Rows fully inside the visible area last frame (the self-test reads it).
+    pub visible: Vec<Ref>,
+    /// Row rects on screen last frame and their "+" buttons (the self-test).
+    pub row_rects: Vec<(Ref, Rect)>,
+    pub plus_rect: Option<(Ref, Rect)>,
+    /// The Explorer has the keyboard (last click was in it): arrows move the selection.
+    pub focused: bool,
+    /// Drag hover: the row and when the pointer arrived (auto-expand).
+    drag_hover: Option<(Ref, Instant)>,
+    /// Flattened rows and what they were built from (doc id, tree revision,
+    /// expanded-set fingerprint, filter).
+    rows_cache: Option<((u64, u64, u64, String), std::rc::Rc<Vec<(Ref, usize)>>)>,
+    /// While searching: ancestors of a match, drawn open (caret down).
+    forced_open: HashSet<Ref>,
+    /// The search text last frame (clearing it reveals the selection).
+    last_filter: String,
+}
+
+/// Order-independent fingerprint of the expanded set.
+pub(crate) fn expanded_key(st: &ExplorerState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    st.expanded.iter().fold(st.expanded.len() as u64, |acc, r| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        r.hash(&mut h);
+        acc ^ h.finish()
+    })
+}
+
+/// Drag payload: the instances being dragged.
+#[derive(Clone)]
+pub struct DragRefs(pub Vec<Ref>);
+
+/// An Explorer drag of instances is under way (also on the frame it is let
+/// go; egui drops the payload on Escape). Plugin widgets hear it as a
+/// PluginDrag* drag (plugin_host/widgets_ui.rs `explorer_drag_widget`).
+pub fn explorer_drag_active(ctx: &egui::Context) -> bool {
+    egui::DragAndDrop::has_payload_of_type::<DragRefs>(ctx)
+}
+
+/// The instances currently being dragged from Explorer, if any.
+pub fn explorer_drag_refs(ctx: &egui::Context) -> Option<Vec<Ref>> {
+    egui::DragAndDrop::payload::<DragRefs>(ctx).map(|p| p.0.clone())
+}
+
+/// Where a drop lands relative to the row under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drop {
+    Above,
+    Into,
+    Below,
+}
+
+impl ExplorerState {
+    /// Studio opens a place with every service collapsed (Workspace too);
+    /// a model file shows its contents.
+    pub fn expand_defaults(&mut self, doc: &Document) {
+        if doc.kind == DocKind::Model {
+            self.expanded.insert(doc.dom.root_ref());
+        }
+    }
+
+    /// Expands every collapsed ancestor of `r`.
+    pub fn expand_ancestors(&mut self, doc: &Document, r: Ref) {
+        let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+        while let Some(p) = cur {
+            if p.is_none() {
+                break;
+            }
+            self.expanded.insert(p);
+            cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+        }
+    }
+
+    /// Starts an inline rename of `r`, expanding its ancestors, scrolling it
+    /// into view, and marking the rename field to focus + select all text.
+    pub fn start_rename(&mut self, doc: &Document, r: Ref) -> bool {
+        let Some(name) = doc.dom.get_by_ref(r).map(|i| i.name.clone()) else {
+            return false;
+        };
+        self.expand_ancestors(doc, r);
+        self.renaming = Some((r, name));
+        self.rename_select_all = true;
+        self.rename_grace = if rustudio_core::rustudio_settings::mobile_ui() { 8 } else { 2 };
+        self.scroll_to = Some(r);
+        true
+    }
+}
+
+enum RenameOutcome {
+    Editing,
+    Cancelled,
+    Committed(String),
+}
+
+fn explorer_rename_edit(state: &mut ExplorerState, ui: &mut egui::Ui, r: Ref, edit_rect: Rect) -> RenameOutcome {
+    let edit_id = egui::Id::new(("explorer_rename_edit", r));
+    let mut text = state.renaming.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+    if state.rename_select_all {
+        ui.ctx().memory_mut(|m| m.request_focus(edit_id));
+        let mut st = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(text.chars().count()),
+        )));
+        st.store(ui.ctx(), edit_id);
+        state.rename_select_all = false;
+    }
+    let edit = ui.put(
+        edit_rect,
+        egui::TextEdit::singleline(&mut text)
+            .id(edit_id)
+            .margin(Vec2::new(2.0, 0.0)),
+    );
+    let grace = state.rename_grace > 0;
+    if grace {
+        state.rename_grace -= 1;
+    }
+    // A press anywhere else (the 3D view included, which egui's focus
+    // never sees) ends the rename and keeps the new name, as in Studio.
+    let clicked_out = !grace
+        && ui.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !edit_rect.contains(p))
+        });
+    if grace || edit.clicked() {
+        edit.request_focus();
+    }
+    if edit.clicked() {
+        crate::android_bridge::show_keyboard_now();
+    }
+    let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    if esc {
+        state.renaming = None;
+        state.rename_select_all = false;
+        ui.ctx().memory_mut(|m| m.surrender_focus(edit_id));
+        RenameOutcome::Cancelled
+    } else if enter || (!grace && (edit.lost_focus() || clicked_out)) {
+        state.rename_select_all = false;
+        RenameOutcome::Committed(text)
+    } else {
+        state.renaming = Some((r, text));
+        RenameOutcome::Editing
+    }
+}
+
+/// Studio's sibling order: ReflectionMetadata ExplorerOrder (an int on
+/// ReflectionMetadataClass, category "Reflection", registered by
+///), then the name A–Z (measured in an offline Studio).
+fn sorted_children(doc: &Document, r: Ref) -> Vec<Ref> {
+    let Some(inst) = doc.dom.get_by_ref(r) else {
+        return Vec::new();
+    };
+    // DataModel children: only the services Studio's Explorer lists
+    // (crate::service_visibility); the rest stay in the DataModel.
+    let listed: Option<HashSet<Ref>> = (r == doc.dom.root_ref()).then(|| {
+        crate::service_visibility::listed_root_children(doc, crate::service_visibility::Prefs::current())
+            .into_iter()
+            .collect()
+    });
+    let mut kids: Vec<(i32, String, Ref)> = inst
+        .children()
+        .iter()
+        .filter(|c| listed.as_ref().is_none_or(|l| l.contains(c)))
+        .filter_map(|c| doc.dom.get_by_ref(*c))
+        .map(|i| (crate::studio_panels::explorer_order(i.class.as_str()), i.name.to_lowercase(), i.referent()))
+        .collect();
+    kids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    kids.into_iter().map(|(_, _, r)| r).collect()
+}
+
+/// Rows under `r` as the user expanded them.
+fn flatten_open(doc: &Document, st: &ExplorerState, r: Ref, depth: usize, rows: &mut Vec<(Ref, usize)>) {
+    let mut stack: Vec<(Ref, usize)> = sorted_children(doc, r).into_iter().rev().map(|r| (r, depth)).collect();
+    while let Some((r, depth)) = stack.pop() {
+        rows.push((r, depth));
+        if st.expanded.contains(&r) {
+            for c in sorted_children(doc, r).into_iter().rev() {
+                stack.push((c, depth + 1));
+            }
+        }
+    }
+}
+
+/// The rows to draw, and (while searching) the ancestors drawn open.
+/// Searching keeps the tree: every match shows under its whole parent
+/// chain, like Studio's filtered Explorer.
+fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Ref>) {
+    let mut rows = Vec::new();
+    let root = doc.dom.root_ref();
+    let filter = st.filter.trim().to_lowercase();
+    if filter.is_empty() {
+        flatten_open(doc, st, root, 0, &mut rows);
+        return (rows, HashSet::new());
+    }
+    let mut show: HashSet<Ref> = HashSet::new();
+    let mut ancestors: HashSet<Ref> = HashSet::new();
+    for inst in doc.dom.descendants() {
+        if inst.referent() == root
+            || !(inst.name.to_lowercase().contains(&filter) || inst.class.to_lowercase().contains(&filter))
+        {
+            continue;
+        }
+        show.insert(inst.referent());
+        let mut p = inst.parent();
+        while p.is_some() && p != root && ancestors.insert(p) {
+            show.insert(p);
+            p = doc.dom.get_by_ref(p).map(|i| i.parent()).unwrap_or_else(Ref::none);
+        }
+    }
+    fn walk(
+        doc: &Document,
+        st: &ExplorerState,
+        show: &HashSet<Ref>,
+        ancestors: &HashSet<Ref>,
+        r: Ref,
+        depth: usize,
+        rows: &mut Vec<(Ref, usize)>,
+    ) {
+        for c in sorted_children(doc, r) {
+            if !show.contains(&c) {
+                continue;
+            }
+            rows.push((c, depth));
+            if ancestors.contains(&c) {
+                walk(doc, st, show, ancestors, c, depth + 1, rows);
+            } else if st.expanded.contains(&c) {
+                // A match the user opened shows all it holds.
+                flatten_open(doc, st, c, depth + 1, &mut *rows);
+            }
+        }
+    }
+    walk(doc, st, &show, &ancestors, root, 0, &mut rows);
+    (rows, ancestors)
+}
+
+impl Editor {
+    pub fn explorer_ui(&mut self, ui: &mut egui::Ui) {
+        let _p = rustudio_core::bench::scope("explorer_build");
+        // The keyboard belongs to the Explorer after a click in it.
+        let panel = ui.max_rect();
+        if let Some(p) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None }) {
+            self.explorer.focused = panel.contains(p);
+        }
+        // During Play: which DataModel to inspect.
+        if let Some(showing) = self.game
+            .play
+            .as_ref()
+            .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
+            .map(|p| p.showing)
+        {
+            use rustudio_engine::runtime::Side;
+            let mut pick = showing;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("View").small().color(theme::text_dim()));
+                let r = ui
+                    .selectable_value(&mut pick, Side::Server, "Server")
+                    .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics");
+                self.ui_rects.insert("view.server", r.rect);
+                let r = ui
+                    .selectable_value(&mut pick, Side::Client, "Client")
+                    .on_hover_text("The client's DataModel: what replicated, plus LocalScript changes");
+                self.ui_rects.insert("view.client", r.rect);
+            });
+            if pick != showing {
+                self.show_play_side(pick);
+            }
+        }
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        if mobile && self.explorer.renaming.is_some() {
+            // Pin the rename box at the top of Explorer on mobile so shrinking
+            // the drawer above Android's soft keyboard never scrolls or unmounts
+            // the row being renamed out of view.
+            let (rr, mut text) = self.explorer.renaming.clone().unwrap();
+            let class = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(rr)
+                .map(|i| i.class.to_string())
+                .unwrap_or_default();
+            let mut commit = false;
+            let mut cancel = false;
+            let mut bar_rect = Rect::NOTHING;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint_class_icon(ui.painter(), ir, &class);
+                let edit_w = (ui.available_width() - 56.0).max(80.0);
+                let edit_id = egui::Id::new(("explorer_mob_rename_edit", rr));
+                if self.explorer.rename_select_all {
+                    ui.ctx().memory_mut(|m| m.request_focus(edit_id));
+                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(text.chars().count()),
+                    )));
+                    st.store(ui.ctx(), edit_id);
+                    self.explorer.rename_select_all = false;
+                }
+                let edit = ui.add_sized(
+                    [edit_w, 26.0],
+                    egui::TextEdit::singleline(&mut text)
+                        .id(edit_id)
+                        .hint_text("Rename…"),
+                );
+                let (ok_r, ok_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                ui.painter().rect_filled(ok_r, 5.0, theme::accent());
+                rustudio_engine::ti::paint(ui.painter(), ok_r.shrink(4.0), "check", Color32::WHITE);
+                let (no_r, no_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                ui.painter().rect_filled(no_r, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+                rustudio_engine::ti::paint(ui.painter(), no_r.shrink(4.0), "x", theme::text());
+
+                bar_rect = edit.rect.union(ok_r).union(no_r);
+                let grace = self.explorer.rename_grace > 0;
+                if grace {
+                    self.explorer.rename_grace -= 1;
+                }
+                if grace || edit.clicked() {
+                    edit.request_focus();
+                }
+                if edit.clicked() {
+                    crate::android_bridge::show_keyboard_now();
+                }
+                if ok_resp.clicked() {
+                    commit = true;
+                } else if no_resp.clicked() {
+                    cancel = true;
+                } else {
+                    let (enter, esc) =
+                        ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                    let clicked_out = !grace
+                        && ui.input(|i| {
+                            i.pointer.any_pressed()
+                                && i.pointer.interact_pos().is_some_and(|p| !bar_rect.contains(p))
+                        });
+                    if esc {
+                        cancel = true;
+                    } else if enter || clicked_out {
+                        commit = true;
+                    }
+                }
+            });
+            if cancel {
+                self.explorer.renaming = None;
+                self.explorer.rename_select_all = false;
+                ui.ctx().memory_mut(|m| m.surrender_focus(egui::Id::new(("explorer_mob_rename_edit", rr))));
+                crate::android_bridge::hide_keyboard_now();
+            } else if commit {
+                self.explorer.renaming = None;
+                self.explorer.rename_select_all = false;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    self.game.doc.rename(rr, trimmed);
+                }
+                crate::android_bridge::hide_keyboard_now();
+            } else {
+                self.explorer.renaming = Some((rr, text));
+            }
+        } else {
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.explorer.filter)
+                        .hint_text("Search")
+                        .desired_width(f32::INFINITY),
+                );
+                self.ui_rects.insert("explorer.search", r.rect);
+                // An "x" inside the box's right end clears the search.
+                if !self.explorer.filter.is_empty() {
+                    let x_rect = Rect::from_center_size(
+                        Pos2::new(r.rect.max.x - 10.0, r.rect.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    let x = ui.interact(x_rect, egui::Id::new("explorer_search_clear"), Sense::click());
+                    let x = x.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear search");
+                    let col = if x.hovered() { Color32::WHITE } else { theme::text_dim() };
+                    rustudio_engine::ti::paint(ui.painter(), x_rect, "x", col);
+                    self.ui_rects.insert("explorer.search_clear", x_rect);
+                    if x.clicked() {
+                        self.explorer.filter.clear();
+                    }
+                }
+            });
+        }
+        // Clearing the search keeps what was picked in it in view.
+        if self.explorer.filter.trim().is_empty() && !self.explorer.last_filter.trim().is_empty() {
+            let sel = self.game.doc.selection.clone();
+            for &s in &sel {
+                self.explorer.expand_ancestors(&self.game.doc, s);
+            }
+            if let Some(&last) = sel.last() {
+                self.explorer.scroll_to = Some(last);
+            }
+        }
+        if self.explorer.last_filter != self.explorer.filter {
+            self.explorer.last_filter = self.explorer.filter.clone();
+        }
+        ui.add_space(2.0);
+        let key = (
+            self.game.doc.id,
+            self.game.doc.tree_revision,
+            expanded_key(&self.explorer),
+            self.explorer.filter.clone(),
+        );
+        let rows = match &self.explorer.rows_cache {
+            Some((k, rows)) if *k == key => rows.clone(),
+            _ => {
+                let _p = rustudio_core::bench::scope("explorer_rebuild");
+                let (rows, forced) = flatten(&self.game.doc, &self.explorer);
+                let rows = std::rc::Rc::new(rows);
+                self.explorer.forced_open = forced;
+                self.explorer.rows_cache = Some((key, rows.clone()));
+                rows
+            }
+        };
+        if self.explorer.focused && self.explorer.renaming.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+            self.explorer_keys(ui, &rows);
+        }
+        // show_rows spaces rows by row height + item spacing: zero the
+        // spacing so row i sits exactly at i * ROW_H.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let dragging = egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx());
+        let list_rect = ui.available_rect_before_wrap();
+        let left_third_x = list_rect.min.x + list_rect.width() / 3.0;
+        let multi_on = mobile && self.explorer.multi_select && self.explorer.renaming.is_none();
+        let (ptr_down, ptr_origin, ptr_pos) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            )
+        });
+        if !multi_on || dragging {
+            self.explorer.drag_select = None;
+        }
+        let pointer_in_left_third = multi_on
+            && !dragging
+            && ptr_down
+            && ptr_origin.is_some_and(|o| {
+                list_rect.contains(o)
+                    && o.x <= left_third_x
+                    && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
+            });
+        let mut scroll = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("explorer_scroll");
+        if pointer_in_left_third || self.explorer.drag_select.is_some() {
+            scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+                scroll_bar: true,
+                drag: egui::scroll_area::DragScroll::Never,
+                mouse_wheel: true,
+            });
+        }
+        let row_h = explorer_row_h();
+        if let Some(target) = self.explorer.scroll_to.take() {
+            if let Some(idx) = rows.iter().position(|(r, _)| *r == target) {
+                let view_h = if self.explorer.view_h > 0.0 { self.explorer.view_h } else { ui.available_height() };
+                let cur = self.explorer.offset;
+                let y = idx as f32 * row_h;
+                if y < cur || y + row_h > cur + view_h {
+                    scroll = scroll.vertical_scroll_offset((y - view_h * 0.4).max(0.0));
+                }
+            }
+        }
+        let mut actions: Vec<RowAction> = Vec::new();
+        let mut drawn: Vec<(Ref, Rect)> = Vec::new();
+        self.explorer.plus_rect = None;
+        let out = scroll.show_rows(ui, row_h, rows.len(), |ui, range| {
+            // Dragging near the top or bottom edge scrolls the list.
+            if dragging {
+                let clip = ui.clip_rect();
+                if let Some(p) = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos()) {
+                    if clip.x_range().contains(p.x) {
+                        if p.y < clip.min.y + AUTO_SCROLL_EDGE && p.y > clip.min.y - AUTO_SCROLL_EDGE {
+                            ui.scroll_with_delta(Vec2::new(0.0, 6.0));
+                        } else if p.y > clip.max.y - AUTO_SCROLL_EDGE && p.y < clip.max.y + AUTO_SCROLL_EDGE {
+                            ui.scroll_with_delta(Vec2::new(0.0, -6.0));
+                        }
+                    }
+                }
+            }
+            for i in range {
+                let (r, depth) = rows[i];
+                let top = ui.cursor().min.y;
+                self.explorer_row(ui, r, depth, &mut actions);
+                drawn.push((r, Rect::from_min_max(egui::pos2(ui.min_rect().min.x, top), egui::pos2(ui.max_rect().max.x, top + row_h))));
+                self.hud.explorer_rows += 1;
+            }
+            // Space below the rows accepts drops onto the default parent.
+            let rest = ui.available_rect_before_wrap();
+            if rest.height() > 4.0 {
+                let resp = ui.allocate_rect(rest, Sense::click());
+                if egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx()) {
+                    if let Some(p) = resp.dnd_release_payload::<DragRefs>() {
+                        actions.push(RowAction::Reparent(p.0.clone(), self.game.doc.default_parent()));
+                    }
+                }
+                if resp.clicked() {
+                    actions.push(RowAction::ClearSelection);
+                }
+            }
+        });
+        if dragging {
+            ui.ctx().request_repaint();
+            if rustudio_core::rustudio_settings::mobile_ui() {
+                if let (Some(payload), Some(pos)) = (
+                    egui::DragAndDrop::payload::<DragRefs>(ui.ctx()),
+                    ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos()),
+                ) {
+                    let badge_text = if payload.0.len() == 1 {
+                        self.game
+                            .doc
+                            .dom
+                            .get_by_ref(payload.0[0])
+                            .map(|i| format!("Move {}", i.name))
+                            .unwrap_or_else(|| "Move object".to_string())
+                    } else {
+                        format!("Move {} objects", payload.0.len())
+                    };
+                    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("explorer_drag_badge"));
+                    let p = ui.ctx().layer_painter(layer);
+                    let font = egui::FontId::proportional(12.0);
+                    let fg = theme::text();
+                    let galley = ui.fonts_mut(|f| f.layout_no_wrap(badge_text, font, fg));
+                    let size = galley.size() + Vec2::new(14.0, 8.0);
+                    let pill = Rect::from_center_size(pos - Vec2::new(0.0, 26.0), size);
+                    p.rect_filled(pill, 6.0, theme::panel_dark().gamma_multiply(0.95));
+                    p.rect_stroke(pill, 6.0, Stroke::new(1.0, theme::accent()), egui::StrokeKind::Inside);
+                    p.galley(pill.min + Vec2::new(7.0, 4.0), galley, fg);
+                }
+            }
+        } else {
+            self.explorer.drag_hover = None;
+        }
+        self.explorer.offset = out.state.offset.y;
+        self.explorer.view_h = out.inner_rect.height();
+        let (vis_top, vis_bottom) = (out.inner_rect.min.y, out.inner_rect.max.y);
+
+        // Mobile multi-select: left-third drag-select zone (no scrolling).
+        let mut suppress_click = false;
+        if multi_on && !dragging {
+            let rail = Rect::from_min_max(
+                out.inner_rect.min,
+                Pos2::new(out.inner_rect.min.x + out.inner_rect.width() / 3.0, out.inner_rect.max.y),
+            );
+            let row_idx_at_y = |y: f32| -> Option<usize> {
+                let target_ref = drawn
+                    .iter()
+                    .find(|(_, r)| y >= r.min.y && y < r.max.y)
+                    .or_else(|| {
+                        if let Some(first) = drawn.first() {
+                            if y < first.1.min.y {
+                                return Some(first);
+                            }
+                        }
+                        if let Some(last) = drawn.last() {
+                            if y >= last.1.max.y {
+                                return Some(last);
+                            }
+                        }
+                        None
+                    })
+                    .map(|(r, _)| *r)?;
+                rows.iter().position(|(r, _)| *r == target_ref)
+            };
+
+            if ptr_down {
+                if self.explorer.drag_select.is_none() {
+                    if let Some(origin) = ptr_origin {
+                        if rail.contains(origin) && ui.ctx().layer_id_at(origin) == Some(ui.layer_id()) {
+                            if let Some(start_idx) = row_idx_at_y(origin.y) {
+                                let start_ref = rows[start_idx].0;
+                                let selecting = !self.game.doc.selection.contains(&start_ref);
+                                self.explorer.drag_select = Some(DragSelect {
+                                    start_idx,
+                                    last_idx: start_idx,
+                                    selecting,
+                                    base_selection: self.game.doc.selection.clone(),
+                                    origin,
+                                    active: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let (Some(ds), Some(pos)) = (self.explorer.drag_select.as_mut(), ptr_pos) {
+                    let cur_idx = row_idx_at_y(pos.y).unwrap_or(ds.last_idx);
+                    if !ds.active && (cur_idx != ds.start_idx || (pos - ds.origin).length() > 6.0) {
+                        ds.active = true;
+                    }
+                    if ds.active {
+                        suppress_click = true;
+                        let (lo, hi) = (ds.start_idx.min(cur_idx), ds.start_idx.max(cur_idx));
+                        let mut sel = ds.base_selection.clone();
+                        if ds.selecting {
+                            for &(r, _) in &rows[lo..=hi] {
+                                if !sel.contains(&r) {
+                                    sel.push(r);
+                                }
+                            }
+                        } else {
+                            let remove: HashSet<Ref> = rows[lo..=hi].iter().map(|(r, _)| *r).collect();
+                            sel.retain(|r| !remove.contains(r));
+                        }
+                        self.game.doc.selection = sel;
+                        self.explorer.anchor = Some(rows[cur_idx].0);
+                        if cur_idx != ds.last_idx {
+                            ds.last_idx = cur_idx;
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                        }
+                    }
+                }
+            } else if let Some(ds) = self.explorer.drag_select.take() {
+                if ds.active {
+                    suppress_click = true;
+                }
+            }
+
+            let active = self.explorer.drag_select.as_ref().is_some_and(|ds| ds.active);
+            let p = ui.painter_at(out.inner_rect);
+            p.rect_filled(
+                rail,
+                0.0,
+                Color32::from_rgba_unmultiplied(70, 145, 255, if active { 26 } else { 12 }),
+            );
+            p.line_segment(
+                [Pos2::new(rail.max.x, rail.min.y), Pos2::new(rail.max.x, rail.max.y)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 145, 255, if active { 90 } else { 42 })),
+            );
+        }
+
+        self.explorer.row_rects = drawn.clone();
+        self.explorer.visible = drawn
+            .into_iter()
+            .filter(|(_, r)| r.min.y >= vis_top - 0.5 && r.max.y <= vis_bottom + 0.5)
+            .map(|(r, _)| r)
+            .collect();
+        for a in actions {
+            if suppress_click && matches!(a, RowAction::Click(..) | RowAction::Toggle(..) | RowAction::ClearSelection) {
+                continue;
+            }
+            self.apply_row_action(a, &rows);
+        }
+        if self.explorer.rename_select_all {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(crate) fn start_explorer_rename(&mut self, r: Ref) {
+        if self.explorer.start_rename(&self.game.doc, r) {
+            crate::android_bridge::show_keyboard_now();
+        }
+    }
+
+    /// Arrow keys: Up / Down move the selection (Shift extends it), Left
+    /// collapses or goes to the parent, Right expands or goes to the first child.
+    fn explorer_keys(&mut self, ui: &egui::Ui, rows: &[(Ref, usize)]) {
+        use egui::Key;
+        let (up, down, left, right, shift) = ui.input(|i| {
+            (
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.modifiers.shift,
+            )
+        });
+        if !(up || down || left || right) {
+            return;
+        }
+        let cur = self.game.doc.selection.last().copied();
+        let idx = cur.and_then(|c| rows.iter().position(|(r, _)| *r == c));
+        if up || down {
+            let next = match idx {
+                Some(i) if up => i.saturating_sub(1),
+                Some(i) => (i + 1).min(rows.len().saturating_sub(1)),
+                None => 0,
+            };
+            if let Some((r, _)) = rows.get(next) {
+                let r = *r;
+                if shift {
+                    let anchor = self.explorer.anchor.unwrap_or(r);
+                    if let (Some(a), Some(b)) = (rows.iter().position(|(x, _)| *x == anchor), Some(next)) {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        let mut sel: Vec<Ref> = rows[lo..=hi].iter().map(|(x, _)| *x).collect();
+                        // (the moving end last: it is the one the next arrow moves)
+                        sel.retain(|x| *x != r);
+                        sel.push(r);
+                        self.game.doc.selection = sel;
+                    }
+                } else {
+                    self.game.doc.selection = vec![r];
+                    self.explorer.anchor = Some(r);
+                }
+                self.explorer.scroll_to = Some(r);
+            }
+            return;
+        }
+        let Some(c) = cur else {
+            return;
+        };
+        let has_kids = self.game.doc.dom.get_by_ref(c).is_some_and(|i| !i.children().is_empty());
+        if left {
+            if self.explorer.expanded.contains(&c) {
+                self.explorer.expanded.remove(&c);
+            } else if let Some(p) = self.game.doc.dom.get_by_ref(c).map(|i| i.parent()) {
+                if p != self.game.doc.dom.root_ref() && !p.is_none() {
+                    self.game.doc.selection = vec![p];
+                    self.explorer.anchor = Some(p);
+                    self.explorer.scroll_to = Some(p);
+                }
+            }
+        } else if right && has_kids {
+            if !self.explorer.expanded.contains(&c) {
+                self.explorer.expanded.insert(c);
+            } else if let Some(first) = sorted_children(&self.game.doc, c).first() {
+                self.game.doc.selection = vec![*first];
+                self.explorer.anchor = Some(*first);
+                self.explorer.scroll_to = Some(*first);
+            }
+        }
+    }
+
+    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, actions: &mut Vec<RowAction>) {
+        let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
+            return;
+        };
+        let name = inst.name.clone();
+        let class = inst.class.to_string();
+        let shape = self.game.doc.prop(r, "Shape").and_then(|v| match v {
+            rbx_types::Variant::Enum(e) => Some(e.to_u32()),
+            rbx_types::Variant::EnumItem(e) => Some(e.value),
+            _ => None,
+        });
+        let parent = inst.parent();
+        let has_children = !inst.children().is_empty();
+        let selected = self.game.doc.selection.contains(&r);
+        let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
+
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let row_h = if mobile { MOBILE_ROW_H } else { ROW_H };
+        let row_sense = if mobile {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), row_sense);
+        let painter = ui.painter_at(rect);
+        // Drag over this row: above / into / below by the pointer's height.
+        let drag_pos = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos());
+        let drag_over_row = egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx())
+            && (resp.contains_pointer() || drag_pos.is_some_and(|p| rect.contains(p)));
+        let drop = drag_over_row.then(|| {
+            if depth == 0 {
+                return Drop::Into;
+            }
+            let y = drag_pos.map_or(rect.center().y, |p| p.y);
+            let t = (y - rect.min.y) / rect.height();
+            if t < 0.25 {
+                Drop::Above
+            } else if t > 0.75 && !expanded {
+                Drop::Below
+            } else {
+                Drop::Into
+            }
+        });
+        if selected {
+            painter.rect_filled(rect, 0.0, theme::select_bg());
+        } else if resp.hovered() || drop.is_some() {
+            painter.rect_filled(rect, 0.0, theme::hover_bg());
+        }
+        // Team Create remote collaborator selection highlight in Explorer.
+        if let Some((peer_name, peer_col)) = self.live_peer_selecting(r) {
+            let c32 = Color32::from_rgb(
+                (peer_col[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (peer_col[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (peer_col[2].clamp(0.0, 1.0) * 255.0) as u8,
+            );
+            let tint = Color32::from_rgba_unmultiplied(c32.r(), c32.g(), c32.b(), 28);
+            if !selected {
+                painter.rect_filled(rect, 0.0, tint);
+            }
+            let bar = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 3.0, rect.max.y));
+            painter.rect_filled(bar, 0.0, c32);
+            painter.rect_stroke(rect.shrink(0.5), 1.0, Stroke::new(1.0, c32), egui::StrokeKind::Inside);
+            if resp.hovered() {
+                let _ = resp.clone().on_hover_text(format!("Selected by {peer_name}"));
+            }
+        }
+        // Script uncommitted draft indicator dot in Explorer.
+        if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+            && self.live_script_has_draft(r) == Some(true)
+        {
+            let dot = Pos2::new(rect.max.x - 10.0, rect.center().y);
+            painter.circle_filled(dot, 3.0, theme::accent());
+        }
+        let x0 = rect.min.x + 4.0 + depth as f32 * INDENT;
+        match drop {
+            Some(Drop::Into) => {
+                painter.rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
+            }
+            Some(d) => {
+                let y = if d == Drop::Above { rect.min.y + 1.0 } else { rect.max.y - 1.0 };
+                painter.line_segment([Pos2::new(x0, y), Pos2::new(rect.max.x - 4.0, y)], Stroke::new(2.0, theme::accent()));
+                painter.circle_filled(Pos2::new(x0, y), 3.0, theme::accent());
+            }
+            None => {}
+        }
+        // Auto-expand a collapsed row the drag rests on.
+        if drop.is_some() && has_children && !expanded {
+            match self.explorer.drag_hover {
+                Some((h, since)) if h == r => {
+                    if since.elapsed().as_secs_f32() > AUTO_EXPAND_S {
+                        self.explorer.expanded.insert(r);
+                        self.explorer.drag_hover = None;
+                    }
+                }
+                _ => self.explorer.drag_hover = Some((r, Instant::now())),
+            }
+        }
+        let tri_rect = if mobile {
+            Rect::from_center_size(Pos2::new(x0 + 10.0, rect.center().y), Vec2::splat(16.0))
+        } else {
+            Rect::from_center_size(Pos2::new(x0 + 6.0, rect.center().y), Vec2::splat(12.0))
+        };
+        let tri_hit_rect = if mobile {
+            Rect::from_min_max(
+                Pos2::new((x0 - 10.0).max(rect.min.x), rect.min.y),
+                Pos2::new(x0 + 28.0, rect.max.y),
+            )
+        } else {
+            tri_rect.expand(3.0)
+        };
+        if has_children {
+            let glyph = if expanded { "caret-down-filled" } else { "caret-right-filled" };
+            rustudio_engine::ti::paint(&painter, tri_rect, glyph, theme::text_dim());
+        }
+        let is_starter_gui = class == "StarterGui";
+        let sg_ref = self.game.doc.find_child(self.game.doc.dom.root_ref(), "StarterGui");
+        let gui_hidden = !self.starter_gui_shown()
+            && sg_ref.is_some_and(|sg| r == sg || self.game.doc.is_ancestor(sg, r));
+        let icon_x = if mobile { x0 + 30.0 } else { x0 + 22.0 };
+        let icon_rect = Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(16.0));
+        icons::paint_instance_icon(&painter, icon_rect, &class, shape);
+        let text_pos = Pos2::new(if mobile { x0 + 42.0 } else { x0 + 34.0 }, rect.center().y);
+        // StarterGui eye toggle (ShowDevelopmentGui): toggles edit-mode UI
+        // visibility on StarterGui (Studio's UI visibility toggle and the
+        // Explorer's dimmed StarterGui rows).
+        let eye_rect = is_starter_gui.then(|| {
+            Rect::from_center_size(Pos2::new(rect.max.x - 10.0, rect.center().y), Vec2::splat(16.0))
+        });
+        let eye = eye_rect.map(|er| {
+            let e = ui.interact(er, egui::Id::new(("explorer_gui_eye", r)), Sense::click());
+            let shown = self.starter_gui_shown();
+            if e.hovered() {
+                painter.rect_filled(er.expand(1.0), 3.0, theme::active_tab());
+            }
+            let glyph = if shown { "eye" } else { "eye-off" };
+            let col = if e.hovered() {
+                if theme::is_dark() { theme::selection_text() } else { theme::text() }
+            } else if shown {
+                theme::text()
+            } else {
+                theme::text_dim()
+            };
+            rustudio_engine::ti::paint(&painter, er, glyph, col);
+            e.on_hover_text("Toggle UI Visibility (ShowDevelopmentGui)")
+        });
+        // The "+" just right of the name while the row is hovered (Studio's quick insert),
+        // or right-aligned touch quick actions (+, Rename, Delete) on the selected row in Mobile UI.
+        let renaming = self.explorer.renaming.as_ref().is_some_and(|(rr, _)| *rr == r);
+        let label = if name.is_empty() { format!("({class})") } else { name.clone() };
+        let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), theme::text()).size().x);
+        let right_pad = if is_starter_gui { 28.0 } else { 10.0 };
+        let mut mob_rename = None;
+        let mut mob_delete = None;
+        let mut mob_drag = None;
+        let plus = if mobile && selected && !renaming {
+            let mut rx = rect.max.x - right_pad;
+            let del_resp = if depth > 0 {
+                let dr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
+                rx -= 22.0;
+                let d = ui.interact(dr, egui::Id::new(("explorer_mob_del", r)), Sense::click());
+                painter.rect_filled(dr, 4.0, Color32::from_rgba_unmultiplied(239, 68, 68, 42));
+                rustudio_engine::ti::paint(&painter, dr.shrink(2.0), "trash", Color32::from_rgb(248, 130, 130));
+                Some(d)
+            } else {
+                None
+            };
+            mob_delete = del_resp;
+            let rr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
+            rx -= 22.0;
+            let ren = ui.interact(rr, egui::Id::new(("explorer_mob_rename", r)), Sense::click());
+            painter.rect_filled(rr, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+            rustudio_engine::ti::paint(&painter, rr.shrink(2.0), "pencil", Color32::WHITE);
+            mob_rename = Some(ren);
+            let pr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
+            rx -= 22.0;
+            let p = ui.interact(pr, egui::Id::new(("explorer_plus", r)), Sense::click());
+            painter.rect_filled(pr, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+            rustudio_engine::ti::paint(&painter, pr.shrink(2.0), "plus", Color32::WHITE);
+            self.explorer.plus_rect = Some((r, pr));
+            if depth > 0 {
+                let gr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::new(20.0, 18.0));
+                let g = ui.interact(gr, egui::Id::new(("explorer_mob_drag", r)), Sense::drag());
+                let fill = if g.dragged() {
+                    theme::accent()
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                };
+                painter.rect_filled(gr, 4.0, fill);
+                rustudio_engine::ti::paint(&painter, gr.shrink(2.0), "grip-vertical", Color32::WHITE);
+                mob_drag = Some(g);
+            }
+            Some(p)
+        } else if !renaming {
+            let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - right_pad);
+            let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
+            let row_hot = ui.rect_contains_pointer(rect) && !egui::DragAndDrop::has_any_payload(ui.ctx());
+            let plus = row_hot.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
+            if let Some(p) = &plus {
+                if p.hovered() {
+                    painter.rect_filled(plus_rect.expand(1.0), 3.0, theme::active_tab());
+                }
+                let plus_col = if p.hovered() && theme::is_dark() {
+                    theme::selection_text()
+                } else {
+                    theme::text()
+                };
+                rustudio_engine::ti::paint(&painter, plus_rect, "plus", plus_col);
+                self.explorer.plus_rect = Some((r, plus_rect));
+            }
+            plus
+        } else {
+            None
+        };
+
+        if renaming && !mobile {
+            let edit_rect = Rect::from_min_max(Pos2::new(text_pos.x, rect.min.y + 1.0), Pos2::new(rect.max.x - 4.0, rect.max.y - 1.0));
+            if let RenameOutcome::Committed(text) = explorer_rename_edit(&mut self.explorer, ui, r, edit_rect) {
+                actions.push(RowAction::Rename(r, text));
+            }
+        } else {
+            // Studio ExplorerPlugin (IsGuiShown + getIsIconEnabled): dim StarterGui
+            // and its descendants when ShowDevelopmentGui is false.
+            let color = if selected {
+                Color32::WHITE
+            } else if gui_hidden {
+                theme::text_dim()
+            } else {
+                theme::text()
+            };
+            let (label, col) = if name.is_empty() { (format!("({class})"), theme::text_dim()) } else { (name.clone(), color) };
+            painter.text(text_pos, egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
+
+            // Right-aligned programmable addon row badges (Milestone 4).
+            if !(mobile && selected) {
+                let badges = self
+                    .ui
+                    .addon_host
+                    .explorer_badges_for(&crate::addons::doc_bridge::ref_id(r));
+                if !badges.is_empty() {
+                    let min_x = text_pos.x + name_w + if plus.is_some() { 26.0 } else { 8.0 };
+                    let mut right_x = rect.max.x - if is_starter_gui { 28.0 } else { 6.0 };
+                    let font = egui::FontId::proportional(10.0);
+                    for (bi, badge) in badges.iter().rev().enumerate() {
+                        let fg = if selected {
+                            Color32::WHITE
+                        } else {
+                            badge.color.unwrap_or_else(theme::text_dim)
+                        };
+                        let galley = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(badge.text.clone(), font.clone(), fg)
+                        });
+                        let pill_w = galley.size().x + 10.0;
+                        let pill_h = 14.0_f32.min(rect.height() - 4.0).max(10.0);
+                        if right_x - pill_w < min_x {
+                            break;
+                        }
+                        let pill_rect = Rect::from_min_max(
+                            Pos2::new(right_x - pill_w, rect.center().y - pill_h * 0.5),
+                            Pos2::new(right_x, rect.center().y + pill_h * 0.5),
+                        );
+                        let bg = if selected {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                        } else if let Some(c) = badge.color {
+                            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 32)
+                        } else {
+                            theme::active_tab()
+                        };
+                        let border = if selected {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 80)
+                        } else if let Some(c) = badge.color {
+                            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 110)
+                        } else {
+                            theme::divider()
+                        };
+                        painter.rect_filled(pill_rect, 3.0, bg);
+                        painter.rect_stroke(
+                            pill_rect,
+                            3.0,
+                            egui::Stroke::new(0.75, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let text_origin = Pos2::new(
+                            pill_rect.min.x + 5.0,
+                            pill_rect.center().y - galley.size().y * 0.5,
+                        );
+                        painter.galley(text_origin, galley, fg);
+                        if let Some(tip) = &badge.tooltip {
+                            if ui.rect_contains_pointer(pill_rect) {
+                                ui.interact(
+                                    pill_rect,
+                                    egui::Id::new(("exp_badge", r, bi)),
+                                    Sense::hover(),
+                                )
+                                .on_hover_text(tip);
+                            }
+                        }
+                        right_x = pill_rect.min.x - 4.0;
+                    }
+                }
+            }
+        }
+
+        // Interaction.
+        if let Some(e) = eye.filter(|e| e.clicked()) {
+            let _ = e;
+            actions.push(RowAction::ToggleShowDevelopmentGui);
+            return;
+        }
+        if let Some(p) = plus.filter(|p| p.clicked()) {
+            actions.push(RowAction::InsertDialog(r, p.rect.right_bottom()));
+            return;
+        }
+        if mob_rename.is_some_and(|b| b.clicked()) {
+            actions.push(RowAction::StartRename(r));
+            return;
+        }
+        if mob_delete.is_some_and(|b| b.clicked()) {
+            actions.push(RowAction::Action("delete"));
+            return;
+        }
+        if resp.clicked() {
+            let on_tri = has_children && resp.interact_pointer_pos().is_some_and(|p| tri_hit_rect.contains(p));
+            if on_tri {
+                actions.push(RowAction::Toggle(r));
+            } else {
+                let m = ui.input(|i| i.modifiers);
+                let toggle = m.command || (mobile && self.explorer.multi_select);
+                actions.push(RowAction::Click(r, toggle, m.shift));
+            }
+        }
+        if resp.double_clicked() {
+            if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                actions.push(RowAction::OpenScript(r));
+            } else {
+                actions.push(RowAction::StartRename(r));
+            }
+        }
+        if let Some(g) = mob_drag.as_ref() {
+            if g.drag_started() {
+                let refs = if selected { self.game.doc.selection.clone() } else { vec![r] };
+                g.dnd_set_drag_payload(DragRefs(refs));
+            }
+        }
+        if resp.drag_started() {
+            // Several selected objects drag together (Studio). Keep the current
+            // selection intact when dragging an unselected row so the user can
+            // drop it onto a Properties Ref field (e.g. RopeConstraint.Attachment1)
+            // without switching Properties away; plugin widgets sync Selection on
+            // hover/drop (plugin_host/widgets_ui.rs).
+            let refs = if selected { self.game.doc.selection.clone() } else { vec![r] };
+            resp.dnd_set_drag_payload(DragRefs(refs));
+        }
+        // A Toolbox card dropped on this row: inserted into it.
+        if resp.dnd_hover_payload::<crate::toolbox::ui::ToolboxDrag>().is_some() {
+            painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, rustudio_engine::theme::select()), egui::StrokeKind::Inside);
+        }
+        // (egui's dnd_release_payload takes whatever payload there is, of
+        // any type: ask only for the kind being carried, or an Explorer drag
+        // released here would be eaten by the Toolbox's check)
+        if egui::DragAndDrop::has_payload_of_type::<crate::toolbox::ui::ToolboxDrag>(ui.ctx()) {
+            if let Some(p) = resp.dnd_release_payload::<crate::toolbox::ui::ToolboxDrag>() {
+                self.toolbox_insert(p.0, crate::toolbox::insert::Target::Parent(r));
+            }
+        }
+        if egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx()) {
+            if let Some(p) = resp.dnd_release_payload::<DragRefs>().or_else(|| {
+                (drag_over_row && ui.input(|i| i.pointer.any_released()))
+                    .then(|| egui::DragAndDrop::take_payload::<DragRefs>(ui.ctx()))
+                    .flatten()
+            }) {
+                let target = match drop.unwrap_or(Drop::Into) {
+                    Drop::Into => r,
+                    // Above / below: beside this row, in its parent (Studio then
+                    // orders siblings by ExplorerOrder and name).
+                    Drop::Above | Drop::Below => parent,
+                };
+                actions.push(RowAction::Reparent(p.0.clone(), target));
+            }
+        }
+        let script = matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript");
+        let can_paste = self.has_paste_data();
+        resp.context_menu(|ui| {
+            ui.set_min_width(200.0);
+            if !selected {
+                actions.push(RowAction::Click(r, false, false));
+            }
+            let item = |ui: &mut egui::Ui, label: &str, enabled: bool| ui.add_enabled(enabled, egui::Button::new(label).frame(false)).clicked();
+            if item(ui, "Cut", true) {
+                actions.push(RowAction::Action("cut"));
+                ui.close();
+            }
+            if item(ui, "Copy", true) {
+                actions.push(RowAction::Action("copy"));
+                ui.close();
+            }
+            if can_paste && item(ui, "Paste Into", true) {
+                actions.push(RowAction::Action("paste_into"));
+                ui.close();
+            }
+            ui.add_enabled_ui(false, |ui| ui.menu_button("Copy As", |_| {}));
+            ui.separator();
+            if item(ui, "Duplicate", true) {
+                actions.push(RowAction::Action("duplicate"));
+                ui.close();
+            }
+            if item(ui, "Delete", true) {
+                actions.push(RowAction::Action("delete"));
+                ui.close();
+            }
+            if item(ui, "Rename", true) {
+                actions.push(RowAction::StartRename(r));
+                ui.close();
+            }
+            ui.separator();
+            let group_label = if self.game.doc.should_group_as_frame(&self.game.doc.selection) {
+                "Group as Frame"
+            } else {
+                "Group as Model"
+            };
+            if item(ui, group_label, true) {
+                actions.push(RowAction::Action("group"));
+                ui.close();
+            }
+            if item(ui, "Group as Folder", true) {
+                actions.push(RowAction::GroupFolder);
+                ui.close();
+            }
+            if matches!(class.as_str(), "Model" | "Folder") && item(ui, "Ungroup", true) {
+                actions.push(RowAction::Action("ungroup"));
+                ui.close();
+            }
+            let csg_sel: &[Ref] = if selected { &self.game.doc.selection } else { std::slice::from_ref(&r) };
+            let edit_ok = !self.game.is_playing();
+            let can_union = edit_ok
+                && csg_sel.len() >= 2
+                && csg_sel.iter().all(|&x| rustudio_engine::runtime::domains::geometry::ops::is_csg_part(&self.game.doc, x));
+            let can_negate = edit_ok
+                && !csg_sel.is_empty()
+                && csg_sel.iter().all(|&x| rustudio_engine::runtime::domains::geometry::ops::is_csg_part(&self.game.doc, x));
+            let can_separate = edit_ok
+                && !csg_sel.is_empty()
+                && csg_sel.iter().all(|&x| rustudio_engine::runtime::domains::geometry::ops::is_part_operation(&self.game.doc, x));
+            let any_csg = can_union || can_negate || can_separate;
+            ui.add_enabled_ui(any_csg, |ui| {
+                ui.menu_button("Solid Modeling", |ui| {
+                    if item(ui, "Union", can_union) {
+                        actions.push(RowAction::Action("union"));
+                        ui.close();
+                    }
+                    if item(ui, "Intersect", can_union) {
+                        actions.push(RowAction::Action("intersect"));
+                        ui.close();
+                    }
+                    if item(ui, "Negate", can_negate) {
+                        actions.push(RowAction::Action("negate"));
+                        ui.close();
+                    }
+                    if item(ui, "Separate", can_separate) {
+                        actions.push(RowAction::Action("separate"));
+                        ui.close();
+                    }
+                });
+            });
+            ui.menu_button("Insert", |ui| {
+                if item(ui, "Insert Part", true) {
+                    actions.push(RowAction::Insert("Part", r));
+                    ui.close();
+                }
+                if item(ui, "Insert Object…", true) {
+                    let at = ui.ctx().pointer_hover_pos().unwrap_or_default();
+                    actions.push(RowAction::InsertDialog(r, at));
+                    ui.close();
+                }
+                if item(ui, "Import Roblox Model", true) {
+                    actions.push(RowAction::ImportModel(r));
+                    ui.close();
+                }
+            });
+            ui.menu_button("Hierarchy", |ui| {
+                if item(ui, "Select Children", true) {
+                    actions.push(RowAction::SelectChildren(r));
+                    ui.close();
+                }
+            });
+            ui.separator();
+            if item(ui, "Zoom to", true) {
+                actions.push(RowAction::Action("focus"));
+                ui.close();
+            }
+            item(ui, "Show Orientation Indicator", false);
+            ui.separator();
+            item(ui, "Convert to Package", false);
+            ui.menu_button("Save / Export", |ui| {
+                if item(ui, "Save to Roblox…", true) {
+                    actions.push(RowAction::SaveSelectionToRoblox);
+                    ui.close();
+                }
+                if item(ui, "Export as OBJ…", true) {
+                    actions.push(RowAction::ExportObj);
+                    ui.close();
+                }
+                if item(ui, "Export as glTF…", true) {
+                    actions.push(RowAction::ExportGltf);
+                    ui.close();
+                }
+                if item(ui, "Save to File…", true) {
+                    actions.push(RowAction::SaveSelection);
+                    ui.close();
+                }
+                ui.separator();
+                if item(ui, "Publish as Plugin…", true) {
+                    actions.push(RowAction::PublishAsPlugin);
+                    ui.close();
+                }
+            });
+            if script {
+                ui.separator();
+                if item(ui, "Edit Source", true) {
+                    actions.push(RowAction::OpenScript(r));
+                    ui.close();
+                }
+            }
+            let eff_sel: Vec<Ref> = if selected {
+                self.game.doc.selection.clone()
+            } else {
+                vec![r]
+            };
+            let addon_actions = self
+                .ui
+                .addon_host
+                .explorer_context_actions_for(&class, eff_sel.len());
+            if !addon_actions.is_empty() {
+                ui.separator();
+                if addon_actions.len() <= 3 {
+                    for act in addon_actions {
+                        if item(ui, &act.title, true) {
+                            actions.push(RowAction::AddonContextAction(
+                                act.full_id,
+                                r,
+                                eff_sel.clone(),
+                            ));
+                            ui.close();
+                        }
+                    }
+                } else {
+                    ui.menu_button("Addons", |ui| {
+                        for act in addon_actions {
+                            if item(ui, &act.title, true) {
+                                actions.push(RowAction::AddonContextAction(
+                                    act.full_id,
+                                    r,
+                                    eff_sel.clone(),
+                                ));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+            ui.separator();
+            if item(ui, "Help", true) {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                    "https://create.roblox.com/docs/reference/engine/classes/{class}"
+                )));
+                ui.close();
+            }
+        });
+        if let Some(pick) = self.props.ref_pick.as_ref() {
+            let ok = self.ref_pick_accepts(r);
+            if resp.hovered() {
+                let stroke = if ok {
+                    Color32::from_rgb(90, 155, 255)
+                } else {
+                    Color32::from_rgb(160, 70, 70)
+                };
+                painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+                ui.ctx().set_cursor_icon(if ok {
+                    egui::CursorIcon::Crosshair
+                } else {
+                    egui::CursorIcon::NotAllowed
+                });
+            }
+            let tip = if ok {
+                format!("Click to assign {} to {}", name, pick.prop)
+            } else {
+                format!("{class} (expected {})", pick.expected_class)
+            };
+            resp.on_hover_text_at_pointer(RichText::new(tip).small());
+        } else {
+            resp.on_hover_text_at_pointer(RichText::new(class).small());
+        }
+    }
+
+    fn apply_row_action(&mut self, a: RowAction, rows: &[(Ref, usize)]) {
+        match a {
+            RowAction::Toggle(r) => {
+                if !self.explorer.expanded.remove(&r) {
+                    self.explorer.expanded.insert(r);
+                }
+            }
+            RowAction::Click(r, toggle, range) => {
+                if self.props.ref_pick.is_some() {
+                    if !self.commit_ref_pick(r) {
+                        if let Some(pk) = self.props.ref_pick.as_ref() {
+                            self.warn(format!("Cannot assign to {}: expected {}", pk.prop, pk.expected_class));
+                        }
+                    }
+                    return;
+                }
+                if range {
+                    let anchor = self.explorer.anchor.unwrap_or(r);
+                    let a = rows.iter().position(|(x, _)| *x == anchor);
+                    let b = rows.iter().position(|(x, _)| *x == r);
+                    if let (Some(a), Some(b)) = (a, b) {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        self.game.doc.selection = rows[lo..=hi].iter().map(|(x, _)| *x).collect();
+                        return;
+                    }
+                }
+                if toggle {
+                    if let Some(pos) = self.game.doc.selection.iter().position(|s| *s == r) {
+                        self.game.doc.selection.remove(pos);
+                    } else {
+                        self.game.doc.selection.push(r);
+                    }
+                } else {
+                    self.game.doc.selection = vec![r];
+                }
+                self.explorer.anchor = Some(r);
+            }
+            RowAction::ClearSelection => {
+                if self.props.ref_pick.take().is_some() {
+                    return;
+                }
+                self.game.doc.selection.clear();
+            }
+            RowAction::StartRename(r) => {
+                self.start_explorer_rename(r);
+            }
+            RowAction::Rename(r, name) => {
+                self.explorer.renaming = None;
+                self.explorer.rename_select_all = false;
+                let name = name.trim();
+                if !name.is_empty() {
+                    self.game.doc.rename(r, name);
+                }
+            }
+            RowAction::Reparent(refs, parent) => {
+                if refs.iter().all(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| i.parent() == parent)) {
+                    return; // dropped beside itself: nothing moves
+                }
+                let n = self.game.doc.reparent(&refs, parent);
+                if n > 0 {
+                    self.explorer.expanded.insert(parent);
+                    let pname = self.game.doc.dom.get_by_ref(parent).map(|i| i.name.clone()).unwrap_or_default();
+                    self.info(format!("Moved {n} object(s) into {pname}"));
+                } else if !refs.contains(&parent) {
+                    self.warn("Cannot move there (services, the root, or into its own descendant)");
+                }
+            }
+            RowAction::Insert(class, parent) => {
+                self.explorer.expanded.insert(parent);
+                self.insert_class(class, parent);
+            }
+            RowAction::InsertDialog(parent, at) => {
+                self.explorer.expanded.insert(parent);
+                self.open_insert_popup(parent, at);
+            }
+            RowAction::ImportModel(parent) => {
+                self.game.doc.selection = vec![parent];
+                self.insert_from_file();
+            }
+            RowAction::SaveSelectionToRoblox => self.save_selection_to_roblox(),
+            RowAction::SaveSelection => self.save_selection(),
+            RowAction::ExportObj => self.export_obj_selection(),
+            RowAction::ExportGltf => self.export_gltf_selection(),
+            RowAction::PublishAsPlugin => self.publish_as_plugin(),
+            RowAction::GroupFolder => {
+                let sel = self.game.doc.selection.clone();
+                if let Some(f) = self.game.doc.group_as(&sel, "Folder") {
+                    self.select(vec![f]);
+                }
+            }
+            RowAction::Action(act) => self.run_action(act),
+            RowAction::SelectChildren(r) => {
+                let kids = sorted_children(&self.game.doc, r);
+                self.explorer.expanded.insert(r);
+                self.game.doc.selection = kids;
+            }
+            RowAction::OpenScript(r) => {
+                self.open_script.push(r);
+            }
+            RowAction::ToggleShowDevelopmentGui => {
+                let next = !self.starter_gui_shown();
+                self.set_starter_gui_shown(next);
+            }
+            RowAction::AddonContextAction(full_id, target, sel_refs) => {
+                let target_id = crate::addons::doc_bridge::ref_id(target);
+                let sel_ids: Vec<String> = sel_refs
+                    .into_iter()
+                    .map(crate::addons::doc_bridge::ref_id)
+                    .collect();
+                self.ui
+                    .addon_host
+                    .invoke_explorer_context_action(&full_id, &target_id, &sel_ids);
+                self.apply_addon_doc_commands();
+            }
+        }
+    }
+}
+
+enum RowAction {
+    Toggle(Ref),
+    Click(Ref, bool, bool),
+    ClearSelection,
+    StartRename(Ref),
+    Rename(Ref, String),
+    Reparent(Vec<Ref>, Ref),
+    Insert(&'static str, Ref),
+    InsertDialog(Ref, Pos2),
+    ImportModel(Ref),
+    GroupFolder,
+    SaveSelectionToRoblox,
+    SaveSelection,
+    ExportObj,
+    ExportGltf,
+    PublishAsPlugin,
+    Action(&'static str),
+    SelectChildren(Ref),
+    OpenScript(Ref),
+    ToggleShowDevelopmentGui,
+    AddonContextAction(String, Ref, Vec<Ref>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn search_keeps_the_parent_chain() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let a = doc.insert(ws, InstanceBuilder::new("Folder").with_name("Outer"));
+        let b = doc.insert(a, InstanceBuilder::new("Folder").with_name("Inner"));
+        let hit = doc.insert(b, InstanceBuilder::new("TextButton").with_name("indexButton"));
+        doc.insert(b, InstanceBuilder::new("Folder").with_name("Other"));
+        let mut st = ExplorerState::default();
+        st.filter = "indexbut".into();
+        let (rows, open) = flatten(&doc, &st);
+        let refs: Vec<Ref> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(refs, vec![ws, a, b, hit]);
+        assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert!(open.contains(&ws) && open.contains(&b) && !open.contains(&hit));
+        // Cleared: the picked row stays reachable.
+        st.filter.clear();
+        st.expand_ancestors(&doc, hit);
+        assert!(flatten(&doc, &st).0.iter().any(|r| r.0 == hit));
+    }
+
+    #[test]
+    fn f2_rename_focuses_and_selects_all() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let part = doc.insert(ws, InstanceBuilder::new("Part").with_name("Baseplate"));
+        let mut st = ExplorerState::default();
+        assert!(st.start_rename(&doc, part));
+        assert!(st.expanded.contains(&ws));
+        assert_eq!(st.scroll_to, Some(part));
+
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new(("explorer_rename_edit", part));
+        let rect = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(160.0, 18.0));
+
+        // Frame 1: starting rename immediately focuses the TextEdit and highlights the entire name.
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(matches!(explorer_rename_edit(&mut st, ui, part, rect), RenameOutcome::Editing));
+        })
+        .textures_delta
+        .clear();
+        assert!(ctx.memory(|m| m.has_focus(edit_id)), "rename TextEdit must be focused");
+        let range = egui::text_edit::TextEditState::load(&ctx, edit_id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("rename TextEdit must have a cursor range");
+        let sorted = range.as_sorted_char_range();
+        assert_eq!(
+            (usize::from(sorted.start), usize::from(sorted.end)),
+            (0, "Baseplate".chars().count()),
+            "entire instance name must be highlighted"
+        );
+
+        // Frame 2: typing replaces the highlighted name, Enter commits it.
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Text("Floor".into()));
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut outcome = RenameOutcome::Editing;
+        ctx.run_ui(input, |ui| {
+            outcome = explorer_rename_edit(&mut st, ui, part, rect);
+        })
+        .textures_delta
+        .clear();
+        match outcome {
+            RenameOutcome::Committed(name) => assert_eq!(name, "Floor"),
+            _ => panic!("expected rename commit"),
+        }
+    }
+}

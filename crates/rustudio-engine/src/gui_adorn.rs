@@ -1,0 +1,517 @@
+//! HandleAdornments, Handles and ArcHandles drawn over the 3D view while
+//! playing (the scripts hit-test them in crates/rustudio-engine/src/domains/gui_input.luau, with
+//! the same geometry): boxes / images / pyramids / cylinders / cones as
+//! their faces, spheres as discs, lines as segments, in Color3 at
+//! Transparency; Handles a sphere per face (half size + 2 studs out);
+//! ArcHandles three rings of radius |half size| + 2 with two spheres each,
+//! X red, Y green, Z blue (Studio's look, an offline Studio screenshot 2026-11-08).
+//! Drawn over the world without depth (Studio draws AlwaysOnTop ones so;
+//! the others it depth-tests).
+
+use egui::{Pos2, Shape, Stroke};
+use glam::{Mat3, Vec3};
+
+use super::*;
+use rustudio_core::math::Xform;
+use rustudio_render::scene::{vec3_of, xform_of};
+
+const HANDLE_R: f32 = 0.55;
+
+pub(super) fn is_adornment(class: &str) -> bool {
+    doc::is_a(class, "HandleAdornment") || doc::is_a(class, "HandlesBase")
+}
+
+fn adornee(d: &Document, a: Ref) -> Option<(Xform, Vec3)> {
+    let ad = match d.prop(a, "Adornee") {
+        Some(Variant::Ref(r)) if d.exists(r) => r,
+        _ => return None,
+    };
+    let class = d.class_of(ad)?;
+    if class == "Terrain" {
+        let xf = xform_of(d, ad).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+        return Some((xf, Vec3::ZERO));
+    }
+    if doc::is_a(&class, "BasePart") {
+        return Some((xform_of(d, ad)?, vec3_of(d.prop(ad, "Size")).unwrap_or(Vec3::ONE)));
+    }
+    if doc::is_a(&class, "Attachment") {
+        let parent = d.dom.get_by_ref(ad)?.parent();
+        let p_xf = xform_of(d, parent).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+        let local = match d.prop(ad, "CFrame") {
+            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
+            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+        };
+        return Some((then(&p_xf, &local), Vec3::ZERO));
+    }
+    if class == "Model" {
+        // Its parts' box, axis-aligned to the world.
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for r in d.subtree(ad) {
+            if d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart")) {
+                if let (Some(x), Some(s)) = (xform_of(d, r), vec3_of(d.prop(r, "Size"))) {
+                    let e = x.rot.x_axis.abs() * s.x * 0.5 + x.rot.y_axis.abs() * s.y * 0.5 + x.rot.z_axis.abs() * s.z * 0.5;
+                    lo = lo.min(x.pos - e);
+                    hi = hi.max(x.pos + e);
+                }
+            }
+        }
+        if lo.x <= hi.x {
+            return Some((Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY }, hi - lo));
+        }
+    }
+    None
+}
+
+fn then(a: &Xform, b: &Xform) -> Xform {
+    Xform { pos: a.apply(b.pos), rot: a.rot * b.rot }
+}
+
+const ADORN_NEAR_W: f32 = 0.05;
+
+#[inline]
+fn clip_to_screen(c: glam::Vec4, rect: Rect) -> Pos2 {
+    let ndc = c.truncate() / c.w;
+    Pos2::new(
+        rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(),
+        rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height(),
+    )
+}
+
+fn clip_project_segment(vp: glam::Mat4, rect: Rect, a: Vec3, b: Vec3) -> Option<[Pos2; 2]> {
+    let mut ca = vp * a.extend(1.0);
+    let mut cb = vp * b.extend(1.0);
+    if ca.w < ADORN_NEAR_W && cb.w < ADORN_NEAR_W {
+        return None;
+    }
+    if ca.w < ADORN_NEAR_W {
+        let t = (ADORN_NEAR_W - ca.w) / (cb.w - ca.w);
+        ca = ca + (cb - ca) * t;
+    } else if cb.w < ADORN_NEAR_W {
+        let t = (ADORN_NEAR_W - cb.w) / (ca.w - cb.w);
+        cb = cb + (ca - cb) * t;
+    }
+    Some([clip_to_screen(ca, rect), clip_to_screen(cb, rect)])
+}
+
+/// Sutherland-Hodgman clips a 3D convex polygon against the camera near plane
+/// (`clip.w >= ADORN_NEAR_W`) and projects it to screen space with consistent winding.
+fn clip_project_poly(vp: glam::Mat4, rect: Rect, pts: &[Vec3]) -> Option<Vec<Pos2>> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let clip: Vec<glam::Vec4> = pts.iter().map(|p| vp * p.extend(1.0)).collect();
+    let mut out: Vec<glam::Vec4> = Vec::with_capacity(clip.len() + 2);
+    let n = clip.len();
+    for i in 0..n {
+        let a = clip[i];
+        let b = clip[(i + 1) % n];
+        let a_in = a.w >= ADORN_NEAR_W;
+        let b_in = b.w >= ADORN_NEAR_W;
+        if a_in {
+            out.push(a);
+            if !b_in {
+                let t = (ADORN_NEAR_W - a.w) / (b.w - a.w);
+                out.push(a + (b - a) * t);
+            }
+        } else if b_in {
+            let t = (ADORN_NEAR_W - a.w) / (b.w - a.w);
+            out.push(a + (b - a) * t);
+        }
+    }
+    if out.len() < 3 {
+        return None;
+    }
+    let mut screen: Vec<Pos2> = out.into_iter().map(|c| clip_to_screen(c, rect)).collect();
+    let area: f32 = (0..screen.len())
+        .map(|i| {
+            let (a, b) = (screen[i], screen[(i + 1) % screen.len()]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    if area < 0.0 {
+        screen.reverse();
+    }
+    Some(screen)
+}
+
+/// Draws a 3D polyline (or closed loop) with exact camera near-plane clipping
+/// and single-stroke rendering so translucent rings have uniform alpha with no
+/// vertex overlap dots or behind-camera chord glitches.
+fn draw_clipped_polyline(
+    vp: glam::Mat4,
+    rect: Rect,
+    pts: &[Vec3],
+    closed: bool,
+    stroke: Stroke,
+    painter: &egui::Painter,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let clip: Vec<glam::Vec4> = pts.iter().map(|p| vp * p.extend(1.0)).collect();
+    if closed && clip.iter().all(|c| c.w >= ADORN_NEAR_W) {
+        let screen: Vec<Pos2> = clip.into_iter().map(|c| clip_to_screen(c, rect)).collect();
+        painter.add(Shape::closed_line(screen, stroke));
+        return;
+    }
+    let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+    let mut run: Vec<Pos2> = Vec::new();
+    for i in 0..seg_count {
+        let a = clip[i];
+        let b = clip[(i + 1) % pts.len()];
+        let a_in = a.w >= ADORN_NEAR_W;
+        let b_in = b.w >= ADORN_NEAR_W;
+        match (a_in, b_in) {
+            (true, true) => {
+                if run.is_empty() {
+                    run.push(clip_to_screen(a, rect));
+                }
+                run.push(clip_to_screen(b, rect));
+            }
+            (true, false) => {
+                if run.is_empty() {
+                    run.push(clip_to_screen(a, rect));
+                }
+                let t = (ADORN_NEAR_W - a.w) / (b.w - a.w);
+                run.push(clip_to_screen(a + (b - a) * t, rect));
+                if run.len() >= 2 {
+                    painter.add(Shape::line(std::mem::take(&mut run), stroke));
+                } else {
+                    run.clear();
+                }
+            }
+            (false, true) => {
+                let t = (ADORN_NEAR_W - a.w) / (b.w - a.w);
+                run.push(clip_to_screen(a + (b - a) * t, rect));
+                run.push(clip_to_screen(b, rect));
+            }
+            (false, false) => {
+                if run.len() >= 2 {
+                    painter.add(Shape::line(std::mem::take(&mut run), stroke));
+                } else {
+                    run.clear();
+                }
+            }
+        }
+    }
+    if run.len() >= 2 {
+        painter.add(Shape::line(run, stroke));
+    }
+}
+
+/// Paints camera-facing 3D polygons sorted far-to-near with near-plane clipping.
+fn draw_culled_faces(
+    vp: glam::Mat4,
+    cam_pos: Vec3,
+    rect: Rect,
+    faces: Vec<Vec<Vec3>>,
+    col: Color32,
+    painter: &egui::Painter,
+) {
+    let mut visible: Vec<(f32, Vec<Vec3>)> = faces
+        .into_iter()
+        .filter_map(|poly| {
+            if poly.len() < 3 {
+                return None;
+            }
+            let n = (poly[1] - poly[0]).cross(poly[2] - poly[0]);
+            if n.dot(cam_pos - poly[0]) <= 0.0 {
+                return None;
+            }
+            let center: Vec3 = poly.iter().copied().sum::<Vec3>() / poly.len() as f32;
+            Some(((center - cam_pos).length_squared(), poly))
+        })
+        .collect();
+    visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, poly) in visible {
+        if let Some(screen) = clip_project_poly(vp, rect, &poly) {
+            painter.add(Shape::convex_polygon(screen, col, Stroke::NONE));
+        }
+    }
+}
+
+impl Gui {
+    /// Adornments the scripts made, under the LocalPlayer's PlayerGui and in
+    /// Workspace (found with `sync_roots`' scan: `adorn_roots`).
+    pub(super) fn draw_adornments(&mut self, d: &Document, cam: &Camera, rect: Rect, painter: &egui::Painter) {
+        let mut list: Vec<Ref> = self.adorn_roots.iter().copied().filter(|r| d.exists(*r)).collect();
+        // The LocalPlayer's PlayerGui's, in tree order (`sync_roots` keeps
+        // the set from the journal; the order is found again when it changes).
+        if !self.adorn_pg.is_empty() {
+            if self.adorn_pg_order.is_none() {
+                self.adorn_pg_order = Some(match self.adorn_pg_of {
+                    Some(pg) => d.subtree(pg).into_iter().filter(|r| self.adorn_pg.contains(r)).collect(),
+                    None => Vec::new(),
+                });
+            }
+            list.extend(self.adorn_pg_order.iter().flatten().copied().filter(|r| d.exists(*r)));
+        }
+        let vp = cam.view_proj(rect);
+        let proj = |p: Vec3| cam.project(rect, p);
+        for a in list {
+            let Some(class) = d.class_of(a) else { continue };
+            if !boolp(d, a, "Visible", true) {
+                continue;
+            }
+            let Some((cf, size)) = adornee(d, a) else { continue };
+            let alpha = 1.0 - num(d, a, "Transparency", 0.0);
+            let col = rgba(color(d, a, "Color3", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]), alpha.clamp(0.0, 1.0));
+            let sphere = |c: Vec3, r: f32, colour: Color32| {
+                if let Some(p) = proj(c) {
+                    let px = r / cam.world_per_px(rect, c);
+                    painter.circle_filled(p, px, colour);
+                }
+            };
+            match class.as_str() {
+                "Handles" => {
+                    let faces = match d.prop(a, "Faces") {
+                        Some(Variant::Faces(f)) => f,
+                        _ => rbx_dom_weak::types::Faces::all(),
+                    };
+                    use rbx_dom_weak::types::Faces as F;
+                    for (flag, n) in [
+                        (F::RIGHT, Vec3::X),
+                        (F::LEFT, -Vec3::X),
+                        (F::TOP, Vec3::Y),
+                        (F::BOTTOM, -Vec3::Y),
+                        (F::BACK, Vec3::Z),
+                        (F::FRONT, -Vec3::Z),
+                    ] {
+                        if faces.contains(flag) {
+                            let out = (n * size).abs().max_element() * 0.5 + 2.0;
+                            sphere(cf.apply(n * out), HANDLE_R, col);
+                        }
+                    }
+                }
+                "ArcHandles" => {
+                    let radius = (size * 0.5).length() + 2.0;
+                    let axes = match d.prop(a, "Axes") {
+                        Some(Variant::Axes(x)) => x,
+                        _ => rbx_dom_weak::types::Axes::all(),
+                    };
+                    use rbx_dom_weak::types::Axes as A;
+                    for (flag, u, v, c) in [
+                        (A::X, Vec3::Y, Vec3::Z, Color32::from_rgb(220, 30, 30)),
+                        (A::Y, Vec3::X, Vec3::Z, Color32::from_rgb(40, 200, 40)),
+                        (A::Z, Vec3::X, Vec3::Y, Color32::from_rgb(40, 40, 230)),
+                    ] {
+                        if !axes.contains(flag) {
+                            continue;
+                        }
+                        let pts: Vec<Vec3> = (0..64)
+                            .map(|i| {
+                                let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                                cf.apply((u * t.cos() + v * t.sin()) * radius)
+                            })
+                            .collect();
+                        draw_clipped_polyline(vp, rect, &pts, true, Stroke::new(1.5, c), painter);
+                        let spot = if flag == A::X { Vec3::Z } else if flag == A::Y { Vec3::X } else { Vec3::Y };
+                        sphere(cf.apply(spot * radius), HANDLE_R, c);
+                        sphere(cf.apply(-spot * radius), HANDLE_R, c);
+                    }
+                }
+                _ => {
+                    let local = match d.prop(a, "CFrame") {
+                        Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
+                        _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                    };
+                    let rel = vec3_of(d.prop(a, "SizeRelativeOffset")).unwrap_or(Vec3::ZERO);
+                    let base = then(&Xform { pos: cf.apply(size * rel * 0.5), rot: cf.rot }, &local);
+                    let boxed = |s: Vec3, off: Vec3| {
+                        let h = s * 0.5;
+                        let c = |x: f32, y: f32, z: f32| base.apply(off + Vec3::new(x * h.x, y * h.y, z * h.z));
+                        let faces = vec![
+                            vec![c(1., -1., -1.), c(1., 1., -1.), c(1., 1., 1.), c(1., -1., 1.)],
+                            vec![c(-1., -1., -1.), c(-1., -1., 1.), c(-1., 1., 1.), c(-1., 1., -1.)],
+                            vec![c(-1., 1., -1.), c(-1., 1., 1.), c(1., 1., 1.), c(1., 1., -1.)],
+                            vec![c(-1., -1., -1.), c(1., -1., -1.), c(1., -1., 1.), c(-1., -1., 1.)],
+                            vec![c(-1., -1., 1.), c(1., -1., 1.), c(1., 1., 1.), c(-1., 1., 1.)],
+                            vec![c(-1., -1., -1.), c(-1., 1., -1.), c(1., 1., -1.), c(1., -1., -1.)],
+                        ];
+                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter);
+                    };
+                    match class.as_str() {
+                        "SphereHandleAdornment" => sphere(base.pos, num(d, a, "Radius", 1.0), col),
+                        "BoxHandleAdornment" => boxed(vec3_of(d.prop(a, "Size")).unwrap_or(Vec3::ONE), Vec3::ZERO),
+                        "ImageHandleAdornment" => {
+                            let s = match d.prop(a, "Size") {
+                                Some(Variant::Vector2(v)) => Vec3::new(v.x, v.y, 0.05),
+                                _ => Vec3::new(1.0, 1.0, 0.05),
+                            };
+                            boxed(s, Vec3::ZERO)
+                        }
+                        "CylinderHandleAdornment" => {
+                            let r = num(d, a, "Radius", 1.0).max(0.0);
+                            let h = num(d, a, "Height", 1.0).max(0.0);
+                            let inner = num(d, a, "InnerRadius", 0.0).clamp(0.0, r);
+                            let angle_deg = num(d, a, "Angle", 360.0).clamp(0.0, 360.0);
+                            if r > 1e-5 && angle_deg > 1e-4 {
+                                let full = angle_deg >= 359.9;
+                                let sweep = angle_deg.to_radians();
+                                let wpp = cam.world_per_px(rect, base.pos).max(1e-5);
+                                if inner > 1e-4 && inner < r {
+                                    // Hollow ring / annulus (e.g. PointLight / SpotLight / RotateDragger rings).
+                                    let dr = r - inner;
+                                    let mid_r = 0.5 * (r + inner);
+                                    let px_thick = dr.max(h) / wpp;
+                                    let segs = ((angle_deg / 360.0) * 64.0).ceil().clamp(8.0, 64.0) as usize;
+                                    if inner >= r * 0.75 && h <= dr * 4.0 && px_thick <= 4.0 {
+                                        let count = if full { segs } else { segs + 1 };
+                                        let pts: Vec<Vec3> = (0..count)
+                                            .map(|i| {
+                                                let t = (i as f32 / segs as f32) * sweep;
+                                                base.apply(Vec3::new(t.cos() * mid_r, t.sin() * mid_r, 0.0))
+                                            })
+                                            .collect();
+                                        draw_clipped_polyline(
+                                            vp,
+                                            rect,
+                                            &pts,
+                                            full,
+                                            Stroke::new(px_thick.clamp(1.25, 4.0), col),
+                                            painter,
+                                        );
+                                    } else {
+                                        let z0 = -h * 0.5;
+                                        let z1 = h * 0.5;
+                                        let ring_pt = |rad: f32, i: usize, z: f32| {
+                                            let t = (i as f32 / segs as f32) * sweep;
+                                            base.apply(Vec3::new(t.cos() * rad, t.sin() * rad, z))
+                                        };
+                                        let mut faces = Vec::with_capacity(segs * 4 + 2);
+                                        for i in 0..segs {
+                                            let j = if full && i + 1 == segs { 0 } else { i + 1 };
+                                            let o00 = ring_pt(r, i, z0);
+                                            let o10 = ring_pt(r, j, z0);
+                                            let o11 = ring_pt(r, j, z1);
+                                            let o01 = ring_pt(r, i, z1);
+                                            let i00 = ring_pt(inner, i, z0);
+                                            let i10 = ring_pt(inner, j, z0);
+                                            let i11 = ring_pt(inner, j, z1);
+                                            let i01 = ring_pt(inner, i, z1);
+                                            if h > 1e-5 {
+                                                faces.push(vec![o00, o10, o11, o01]);
+                                                faces.push(vec![i10, i00, i01, i11]);
+                                            }
+                                            faces.push(vec![i01, o01, o11, i11]);
+                                            faces.push(vec![o00, i00, i10, o10]);
+                                        }
+                                        if !full && h > 1e-5 {
+                                            faces.push(vec![ring_pt(inner, 0, z0), ring_pt(r, 0, z0), ring_pt(r, 0, z1), ring_pt(inner, 0, z1)]);
+                                            faces.push(vec![ring_pt(r, segs, z0), ring_pt(inner, segs, z0), ring_pt(inner, segs, z1), ring_pt(r, segs, z1)]);
+                                        }
+                                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter);
+                                    }
+                                } else {
+                                    // Solid cylinder (e.g. SpotLight / SurfaceLight rays, dragger shafts).
+                                    let px_diam = (2.0 * r) / wpp;
+                                    let z0 = -h * 0.5;
+                                    let z1 = h * 0.5;
+                                    if h > r * 4.0 && px_diam <= 3.0 {
+                                        if let Some(seg) = clip_project_segment(
+                                            vp,
+                                            rect,
+                                            base.apply(Vec3::new(0.0, 0.0, z0)),
+                                            base.apply(Vec3::new(0.0, 0.0, z1)),
+                                        ) {
+                                            painter.line_segment(seg, Stroke::new(px_diam.clamp(1.25, 3.0), col));
+                                        }
+                                    } else {
+                                        let segs = ((angle_deg / 360.0) * 32.0).ceil().clamp(6.0, 32.0) as usize;
+                                        let ring_pt = |i: usize, z: f32| {
+                                            let t = (i as f32 / segs as f32) * sweep;
+                                            base.apply(Vec3::new(t.cos() * r, t.sin() * r, z))
+                                        };
+                                        let mut faces = Vec::with_capacity(segs + 4);
+                                        for i in 0..segs {
+                                            let j = if full && i + 1 == segs { 0 } else { i + 1 };
+                                            if h > 1e-5 {
+                                                faces.push(vec![ring_pt(i, z0), ring_pt(j, z0), ring_pt(j, z1), ring_pt(i, z1)]);
+                                            }
+                                        }
+                                        if full {
+                                            let top: Vec<Vec3> = (0..segs).map(|i| ring_pt(i, z1)).collect();
+                                            let bot: Vec<Vec3> = (0..segs).rev().map(|i| ring_pt(i, z0)).collect();
+                                            faces.push(top);
+                                            faces.push(bot);
+                                        } else {
+                                            let c0 = base.apply(Vec3::new(0.0, 0.0, z0));
+                                            let c1 = base.apply(Vec3::new(0.0, 0.0, z1));
+                                            for i in 0..segs {
+                                                faces.push(vec![c1, ring_pt(i, z1), ring_pt(i + 1, z1)]);
+                                                faces.push(vec![c0, ring_pt(i + 1, z0), ring_pt(i, z0)]);
+                                            }
+                                            if h > 1e-5 {
+                                                faces.push(vec![c0, ring_pt(0, z0), ring_pt(0, z1), c1]);
+                                                faces.push(vec![ring_pt(segs, z0), c0, c1, ring_pt(segs, z1)]);
+                                            }
+                                        }
+                                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter);
+                                    }
+                                }
+                            }
+                        }
+                        "ConeHandleAdornment" => {
+                            let r = num(d, a, "Radius", 1.0).max(0.0);
+                            let h = num(d, a, "Height", 1.0).max(0.0);
+                            if r > 1e-5 && h > 1e-5 {
+                                let segs = 24usize;
+                                let apex = base.apply(Vec3::new(0.0, 0.0, -h));
+                                let ring_pt = |i: usize| {
+                                    let t = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                                    base.apply(Vec3::new(t.cos() * r, t.sin() * r, 0.0))
+                                };
+                                let mut faces = Vec::with_capacity(segs + 1);
+                                let mut base_cap = Vec::with_capacity(segs);
+                                for i in 0..segs {
+                                    let p0 = ring_pt(i);
+                                    let p1 = ring_pt((i + 1) % segs);
+                                    faces.push(vec![p1, p0, apex]);
+                                    base_cap.push(p0);
+                                }
+                                faces.push(base_cap);
+                                draw_culled_faces(vp, cam.pos, rect, faces, col, painter);
+                            }
+                        }
+                        "PyramidHandleAdornment" => {
+                            let h = num(d, a, "Height", 1.0);
+                            let s = num(d, a, "Size", 1.0);
+                            boxed(Vec3::new(s, s, h), Vec3::new(0.0, 0.0, -h * 0.5))
+                        }
+                        "LineHandleAdornment" => {
+                            let l = num(d, a, "Length", 5.0);
+                            if let Some(seg) = clip_project_segment(vp, rect, base.pos, base.apply(Vec3::new(0.0, 0.0, -l))) {
+                                painter.line_segment(seg, Stroke::new(num(d, a, "Thickness", 1.0).max(1.0), col));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_project_segment_clips_behind_camera() {
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 0.0, 0.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let vp = cam.view_proj(rect);
+        // Segment going from behind camera to in front along forward direction.
+        let fwd = cam.forward();
+        let behind = cam.pos - fwd * 10.0;
+        let front = cam.pos + fwd * 10.0;
+        let seg = clip_project_segment(vp, rect, behind, front).expect("clipped segment");
+        assert!(seg[0].x.is_finite() && seg[0].y.is_finite());
+        assert!(seg[1].x.is_finite() && seg[1].y.is_finite());
+        // Completely behind camera must be culled.
+        assert!(clip_project_segment(vp, rect, behind, cam.pos - fwd * 2.0).is_none());
+    }
+}

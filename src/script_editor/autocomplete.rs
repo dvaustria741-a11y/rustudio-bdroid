@@ -1,0 +1,4111 @@
+//! Script editor autocomplete and inline suggestions for Luau & Roblox APIs.
+//!
+//! Honors Studio Settings > Script Editor:
+//! - `Enable Autocomplete` (default `true`)
+//! - `EnableOnTypeAutocomplete` (default `true`)
+//! - `ScriptEditorShouldShowPluginMethods` (default `false`)
+//! - `AutocompleteAcceptanceBehavior` (default `3` = InsertOnEnterReplaceOnTab)
+//! - Menu colors: `Menu Item Background Color`, `Selected Menu Item Background Color`,
+//!   `Primary Text Color`, `Secondary Text Color`, `Selected Text Color`.
+
+use std::collections::{HashMap, HashSet};
+
+use egui::text::{CCursor, CCursorRange};
+use egui::{Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
+use rbx_dom_weak::types::Ref;
+use rbx_dom_weak::WeakDom;
+use rustudio_core::api::{self, Api, Kind as ApiKind};
+use rustudio_engine::theme;
+
+use super::pairs::{self, CursorContext};
+use super::{tokenize, Tok};
+
+const MAX_ITEMS: usize = 100;
+const POPUP_MAX_VISIBLE_ROWS: usize = 10;
+const POPUP_ROW_H: f32 = 22.0;
+const POPUP_WIDTH: f32 = 340.0;
+
+// ------------------------------------------------------------------ config
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptBehavior {
+    Insert,
+    Replace,
+    ReplaceOnEnterInsertOnTab,
+    InsertOnEnterReplaceOnTab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptKey {
+    Enter,
+    Tab,
+    Click,
+}
+
+impl AcceptBehavior {
+    pub fn should_replace_word(self, key: AcceptKey) -> bool {
+        match (self, key) {
+            (_, AcceptKey::Click) => true,
+            (AcceptBehavior::Insert, _) => false,
+            (AcceptBehavior::Replace, _) => true,
+            (AcceptBehavior::ReplaceOnEnterInsertOnTab, AcceptKey::Enter) => true,
+            (AcceptBehavior::ReplaceOnEnterInsertOnTab, AcceptKey::Tab) => false,
+            (AcceptBehavior::InsertOnEnterReplaceOnTab, AcceptKey::Enter) => false,
+            (AcceptBehavior::InsertOnEnterReplaceOnTab, AcceptKey::Tab) => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cfg {
+    pub enabled: bool,
+    pub on_type: bool,
+    pub show_plugin_methods: bool,
+    pub acceptance: AcceptBehavior,
+}
+
+impl Default for Cfg {
+    /// Studio's defaults (`studio_settings_schema.rs`).
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            on_type: true,
+            show_plugin_methods: false,
+            acceptance: AcceptBehavior::InsertOnEnterReplaceOnTab,
+        }
+    }
+}
+
+impl Cfg {
+    pub fn from_settings() -> Self {
+        use crate::studio_settings::{flag, get, Val};
+        let d = Self::default();
+        let acceptance = match get("Studio", "AutocompleteAcceptanceBehavior") {
+            Some(Val::Enum(0)) => AcceptBehavior::Insert,
+            Some(Val::Enum(1)) => AcceptBehavior::Replace,
+            Some(Val::Enum(2)) => AcceptBehavior::ReplaceOnEnterInsertOnTab,
+            _ => AcceptBehavior::InsertOnEnterReplaceOnTab,
+        };
+        Self {
+            enabled: flag("Studio", "Enable Autocomplete", d.enabled),
+            on_type: flag("Studio", "EnableOnTypeAutocomplete", d.on_type),
+            show_plugin_methods: flag(
+                "Studio",
+                "ScriptEditorShouldShowPluginMethods",
+                d.show_plugin_methods,
+            ),
+            acceptance,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeColors {
+    pub menu_bg: Color32,
+    pub selected_bg: Color32,
+    pub primary_text: Color32,
+    pub secondary_text: Color32,
+    pub selected_text: Color32,
+    pub kind_keyword: Color32,
+    pub kind_local: Color32,
+    pub kind_function: Color32,
+    pub kind_method: Color32,
+    pub kind_property: Color32,
+    pub kind_event: Color32,
+    pub kind_service: Color32,
+    pub kind_class: Color32,
+    pub kind_enum: Color32,
+    pub kind_enum_item: Color32,
+    pub kind_instance: Color32,
+    pub kind_global: Color32,
+    pub kind_field: Color32,
+    pub kind_type: Color32,
+    pub kind_plugin: Color32,
+    pub kind_snippet: Color32,
+}
+
+impl Default for ThemeColors {
+    fn default() -> Self {
+        Self {
+            menu_bg: Color32::from_rgb(25, 26, 31),
+            selected_bg: Color32::from_rgb(0, 39, 184),
+            primary_text: Color32::WHITE,
+            secondary_text: Color32::from_rgb(106, 111, 129),
+            selected_text: Color32::WHITE,
+            kind_keyword: ItemKind::Keyword.color(),
+            kind_local: ItemKind::Local.color(),
+            kind_function: ItemKind::Function.color(),
+            kind_method: ItemKind::Method.color(),
+            kind_property: ItemKind::Property.color(),
+            kind_event: ItemKind::Event.color(),
+            kind_service: ItemKind::Service.color(),
+            kind_class: ItemKind::Class.color(),
+            kind_enum: ItemKind::Enum.color(),
+            kind_enum_item: ItemKind::EnumItem.color(),
+            kind_instance: ItemKind::Instance.color(),
+            kind_global: ItemKind::Global.color(),
+            kind_field: ItemKind::Field.color(),
+            kind_type: ItemKind::Type.color(),
+            kind_plugin: ItemKind::Plugin.color(),
+            kind_snippet: ItemKind::Snippet.color(),
+        }
+    }
+}
+
+impl ThemeColors {
+    pub fn from_settings() -> Self {
+        if let Some(st) = crate::addons::active_script_theme() {
+            return Self::from_addon(&st.autocomplete);
+        }
+        use crate::studio_settings::color;
+        let d = Self::default();
+        Self {
+            menu_bg: color("Studio", "Menu Item Background Color", d.menu_bg),
+            selected_bg: color("Studio", "Selected Menu Item Background Color", d.selected_bg),
+            primary_text: color("Studio", "Primary Text Color", d.primary_text),
+            secondary_text: color("Studio", "Secondary Text Color", d.secondary_text),
+            selected_text: color("Studio", "Selected Text Color", d.selected_text),
+            ..d
+        }
+    }
+
+    pub fn from_addon(ac: &rustudio_addons::ScriptAutocompleteColors) -> Self {
+        let c = crate::addons::rgba_to_color32;
+        Self {
+            menu_bg: c(ac.menu_bg),
+            selected_bg: c(ac.selected_bg),
+            primary_text: c(ac.primary_text),
+            secondary_text: c(ac.secondary_text),
+            selected_text: c(ac.selected_text),
+            kind_keyword: c(ac.kind_keyword),
+            kind_local: c(ac.kind_local),
+            kind_function: c(ac.kind_function),
+            kind_method: c(ac.kind_method),
+            kind_property: c(ac.kind_property),
+            kind_event: c(ac.kind_event),
+            kind_service: c(ac.kind_service),
+            kind_class: c(ac.kind_class),
+            kind_enum: c(ac.kind_enum),
+            kind_enum_item: c(ac.kind_enum_item),
+            kind_instance: c(ac.kind_instance),
+            kind_global: c(ac.kind_global),
+            kind_field: c(ac.kind_field),
+            kind_type: c(ac.kind_type),
+            kind_plugin: c(ac.kind_plugin),
+            kind_snippet: c(ac.kind_snippet),
+        }
+    }
+
+    pub fn kind_color(&self, kind: ItemKind) -> Color32 {
+        match kind {
+            ItemKind::Keyword => self.kind_keyword,
+            ItemKind::Local => self.kind_local,
+            ItemKind::Function => self.kind_function,
+            ItemKind::Method => self.kind_method,
+            ItemKind::Property => self.kind_property,
+            ItemKind::Event => self.kind_event,
+            ItemKind::Service => self.kind_service,
+            ItemKind::Class => self.kind_class,
+            ItemKind::Enum => self.kind_enum,
+            ItemKind::EnumItem => self.kind_enum_item,
+            ItemKind::Instance => self.kind_instance,
+            ItemKind::Global => self.kind_global,
+            ItemKind::Field => self.kind_field,
+            ItemKind::Type => self.kind_type,
+            ItemKind::Plugin => self.kind_plugin,
+            ItemKind::Snippet => self.kind_snippet,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ data model
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ItemKind {
+    Keyword,
+    Local,
+    Function,
+    Method,
+    Property,
+    Event,
+    Service,
+    Class,
+    Enum,
+    EnumItem,
+    Instance,
+    Global,
+    Field,
+    Type,
+    Plugin,
+    Snippet,
+}
+
+impl ItemKind {
+    pub fn from_addon_kind(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keyword" => ItemKind::Keyword,
+            "local" | "variable" | "var" => ItemKind::Local,
+            "function" | "fn" => ItemKind::Function,
+            "method" => ItemKind::Method,
+            "property" | "prop" => ItemKind::Property,
+            "event" => ItemKind::Event,
+            "service" => ItemKind::Service,
+            "class" => ItemKind::Class,
+            "enum" => ItemKind::Enum,
+            "enum_item" | "enumitem" => ItemKind::EnumItem,
+            "instance" => ItemKind::Instance,
+            "global" => ItemKind::Global,
+            "field" => ItemKind::Field,
+            "type" => ItemKind::Type,
+            "snippet" => ItemKind::Snippet,
+            _ => ItemKind::Plugin,
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            ItemKind::Keyword => "kw",
+            ItemKind::Local => "v",
+            ItemKind::Function => "fn",
+            ItemKind::Method => "m",
+            ItemKind::Property => "p",
+            ItemKind::Event => "ev",
+            ItemKind::Service => "S",
+            ItemKind::Class => "C",
+            ItemKind::Enum => "En",
+            ItemKind::EnumItem => "e",
+            ItemKind::Instance => "I",
+            ItemKind::Global => "G",
+            ItemKind::Field => "f",
+            ItemKind::Type => "T",
+            ItemKind::Plugin => "Pl",
+            ItemKind::Snippet => "sn",
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            ItemKind::Keyword => Color32::from_rgb(235, 121, 115),
+            ItemKind::Local => Color32::from_rgb(156, 206, 255),
+            ItemKind::Function => Color32::from_rgb(250, 228, 170),
+            ItemKind::Method => Color32::from_rgb(198, 152, 255),
+            ItemKind::Property => Color32::from_rgb(112, 160, 255),
+            ItemKind::Event => Color32::from_rgb(245, 178, 72),
+            ItemKind::Service => Color32::from_rgb(82, 204, 156),
+            ItemKind::Class => Color32::from_rgb(92, 196, 232),
+            ItemKind::Enum => Color32::from_rgb(142, 214, 134),
+            ItemKind::EnumItem => Color32::from_rgb(168, 224, 160),
+            ItemKind::Instance => Color32::from_rgb(104, 214, 190),
+            ItemKind::Global => Color32::from_rgb(143, 180, 255),
+            ItemKind::Field => Color32::from_rgb(142, 196, 240),
+            ItemKind::Type => Color32::from_rgb(82, 139, 255),
+            ItemKind::Plugin => Color32::from_rgb(232, 134, 214),
+            ItemKind::Snippet => Color32::from_rgb(130, 210, 175),
+        }
+    }
+
+    fn base_priority(self) -> i32 {
+        match self {
+            ItemKind::Local => 90,
+            ItemKind::Field => 85,
+            ItemKind::Instance => 82,
+            ItemKind::Method => 80,
+            ItemKind::Property => 78,
+            ItemKind::Event => 74,
+            ItemKind::Function => 72,
+            ItemKind::Service => 70,
+            ItemKind::Plugin => 68,
+            ItemKind::EnumItem => 65,
+            ItemKind::Snippet => 62,
+            ItemKind::Global => 55,
+            ItemKind::Class => 52,
+            ItemKind::Enum => 50,
+            ItemKind::Type => 48,
+            ItemKind::Keyword => 45,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub label: String,
+    pub insert_text: String,
+    pub kind: ItemKind,
+    pub detail: String,
+    pub deprecated: bool,
+    pub sort_boost: i32,
+}
+
+impl Item {
+    fn new(label: impl Into<String>, kind: ItemKind, detail: impl Into<String>) -> Self {
+        let label = label.into();
+        Self {
+            insert_text: label.clone(),
+            label,
+            kind,
+            detail: detail.into(),
+            deprecated: false,
+            sort_boost: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionSpan {
+    pub replace_start: usize,
+    pub cursor: usize,
+    pub word_end: usize,
+    pub prefix: String,
+}
+
+#[derive(Debug, Default)]
+pub struct State {
+    pub open: bool,
+    pub items: Vec<Item>,
+    pub selected: usize,
+    pub span: Option<CompletionSpan>,
+    pub last_cursor: Option<usize>,
+    pub anchor_rect: Option<Rect>,
+    pub popup_rect: Option<Rect>,
+    scroll_to_selected: bool,
+}
+
+impl State {
+    pub fn dismiss(&mut self) {
+        self.open = false;
+        self.items.clear();
+        self.selected = 0;
+        self.span = None;
+        self.popup_rect = None;
+        self.scroll_to_selected = false;
+    }
+
+    pub fn selected_item(&self) -> Option<&Item> {
+        self.items.get(self.selected)
+    }
+
+    pub fn refresh(
+        &mut self,
+        src: &str,
+        cursor: usize,
+        dom: Option<&WeakDom>,
+        script_ref: Option<Ref>,
+        plugin_items: &[(String, String)],
+        cfg: &Cfg,
+        manual: bool,
+    ) {
+        if !cfg.enabled {
+            self.dismiss();
+            return;
+        }
+        let Some((span, items)) = complete(src, cursor, dom, script_ref, plugin_items, cfg, manual)
+        else {
+            self.dismiss();
+            return;
+        };
+        if items.is_empty() {
+            self.dismiss();
+            return;
+        }
+        // Try to preserve selection on the same label if still present.
+        let prev_label = self.selected_item().map(|i| i.label.clone());
+        self.selected = prev_label
+            .and_then(|l| items.iter().position(|i| i.label == l))
+            .unwrap_or(0);
+        self.items = items;
+        self.span = Some(span);
+        self.last_cursor = Some(cursor);
+        self.open = true;
+        self.scroll_to_selected = true;
+    }
+
+    /// Merges addon-contributed completion items (from `rustudio.editor.on_complete`)
+    /// into the current autocomplete popup.
+    pub fn merge_addon_items(
+        &mut self,
+        addon_items: &[crate::addons::host::AddonCompletionItem],
+        src: &str,
+        cursor: usize,
+    ) {
+        if addon_items.is_empty() {
+            return;
+        }
+        let span = self.span.clone().unwrap_or_else(|| {
+            let bytes = src.as_bytes();
+            let cur = cursor.min(bytes.len());
+            let mut start = cur;
+            while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+            {
+                start -= 1;
+            }
+            let mut word_end = cur;
+            while word_end < bytes.len()
+                && (bytes[word_end].is_ascii_alphanumeric() || bytes[word_end] == b'_')
+            {
+                word_end += 1;
+            }
+            CompletionSpan {
+                replace_start: start,
+                cursor: cur,
+                word_end,
+                prefix: src[start..cur].to_string(),
+            }
+        });
+        let prefix_lower = span.prefix.to_ascii_lowercase();
+        let mut added = false;
+        for ai in addon_items {
+            if !prefix_lower.is_empty()
+                && !ai.label.to_ascii_lowercase().starts_with(&prefix_lower)
+                && !ai.label.to_ascii_lowercase().contains(&prefix_lower)
+            {
+                continue;
+            }
+            if self.items.iter().any(|existing| existing.label == ai.label) {
+                continue;
+            }
+            self.items.push(Item {
+                label: ai.label.clone(),
+                insert_text: ai.insert_text.clone(),
+                kind: ItemKind::from_addon_kind(&ai.kind),
+                detail: ai.detail.clone(),
+                deprecated: false,
+                sort_boost: ai.sort_boost + 10,
+            });
+            added = true;
+        }
+        if added {
+            self.items.sort_by(|a, b| {
+                b.sort_boost
+                    .cmp(&a.sort_boost)
+                    .then_with(|| b.kind.base_priority().cmp(&a.kind.base_priority()))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            self.span = Some(span);
+            self.last_cursor = Some(cursor);
+            self.open = true;
+            self.scroll_to_selected = true;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ context analysis
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessOp {
+    Dot,
+    Colon,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompletionCtx {
+    Identifier,
+    Member { op: AccessOp, receiver_end: usize },
+    ServiceString,
+    CreatableClassString,
+    ClassString,
+    TypeAnnotation,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+#[derive(Debug, Clone)]
+struct ScanTok<'a> {
+    range: std::ops::Range<usize>,
+    tok: Tok,
+    text: &'a str,
+}
+
+fn scan_significant(src: &str) -> Vec<ScanTok<'_>> {
+    tokenize(src)
+        .into_iter()
+        .filter(|(r, t)| *t != Tok::Comment && !(*t == Tok::Plain && src[r.clone()].trim().is_empty()))
+        .map(|(range, tok)| ScanTok {
+            text: &src[range.clone()],
+            range,
+            tok,
+        })
+        .collect()
+}
+
+/// Checks if a string literal starting at `quote_pos` is the first argument to
+/// `GetService`, `FindService`, `Instance.new`, `IsA`, `FindFirstChildOfClass`,
+/// `FindFirstChildWhichIsA`, `FindFirstAncestorOfClass`, or `FindFirstAncestorWhichIsA`.
+fn detect_string_call_ctx(src: &str, quote_pos: usize) -> Option<CompletionCtx> {
+    let tokens = scan_significant(&src[..quote_pos]);
+    let last = tokens.last()?;
+    // Must be directly inside `(` (e.g. `GetService("...`).
+    if last.text != "(" {
+        return None;
+    }
+    let fn_tok = tokens.get(tokens.len().checked_sub(2)?)?;
+    let sep_tok = tokens.get(tokens.len().checked_sub(3)?);
+    let obj_tok = tokens.get(tokens.len().checked_sub(4)?);
+
+    match (obj_tok.map(|t| t.text), sep_tok.map(|t| t.text), fn_tok.text) {
+        (_, Some(":"), "GetService" | "FindService") => Some(CompletionCtx::ServiceString),
+        (Some("Instance"), Some("."), "new") => Some(CompletionCtx::CreatableClassString),
+        (
+            _,
+            Some(":"),
+            "IsA"
+            | "FindFirstChildOfClass"
+            | "FindFirstChildWhichIsA"
+            | "FindFirstAncestorOfClass"
+            | "FindFirstAncestorWhichIsA",
+        ) => Some(CompletionCtx::ClassString),
+        _ => None,
+    }
+}
+
+/// Heuristic: determines whether a `:` at `colon_pos` introduces a Luau type
+/// annotation rather than a method call (`obj:Method`).
+fn is_type_annotation_colon(src: &str, colon_pos: usize) -> bool {
+    let tokens = scan_significant(&src[..colon_pos]);
+    let Some(prev) = tokens.last() else {
+        return false;
+    };
+    // `function foo(...): ReturnType`
+    if prev.text == ")" {
+        // Walk back to matching `(` and check if preceded by `function [name]`.
+        let mut depth = 0usize;
+        for j in (0..tokens.len()).rev() {
+            match tokens[j].text {
+                ")" => depth += 1,
+                "(" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        // Look back for `function` keyword before `(`.
+                        for k in (0..j).rev().take(4) {
+                            if tokens[k].tok == Tok::Keyword && tokens[k].text == "function" {
+                                return true;
+                            }
+                            if matches!(tokens[k].text, ";" | "=" | "\n" | "end" | "do" | "then") {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    // Must follow an identifier (`local x:` or `function f(x:` or `function f(a, x:`).
+    if !matches!(prev.tok, Tok::Plain | Tok::Global) {
+        return false;
+    }
+    let Some(before_ident) = tokens.len().checked_sub(2).and_then(|i| tokens.get(i)) else {
+        return false;
+    };
+    if before_ident.tok == Tok::Keyword && before_ident.text == "local" {
+        return true;
+    }
+    // Check if inside `function ...(...)` parameter list or `local a, b:`.
+    if before_ident.text == "(" || before_ident.text == "," {
+        let mut depth = 0i32;
+        for j in (0..tokens.len() - 1).rev() {
+            match tokens[j].text {
+                ")" => depth += 1,
+                "(" => {
+                    if depth == 0 {
+                        // Check if this `(` belongs to `function`.
+                        for k in (0..j).rev().take(4) {
+                            if tokens[k].tok == Tok::Keyword && tokens[k].text == "function" {
+                                return true;
+                            }
+                            if matches!(tokens[k].text, "=" | ";" | "end" | "do" | "then") {
+                                break;
+                            }
+                        }
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                "local" if depth == 0 => return true,
+                "=" | ";" | "do" | "then" | "return" if depth == 0 => return false,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Analyzes the completion context and replacement span at byte offset `cursor`.
+fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(CompletionSpan, CompletionCtx)> {
+    let b = src.as_bytes();
+    let cursor = cursor.min(b.len());
+    if !src.is_char_boundary(cursor) {
+        return None;
+    }
+
+    match pairs::cursor_context(src, cursor) {
+        CursorContext::Comment | CursorContext::String { quote: None } => return None,
+        CursorContext::String { quote: Some(q) } => {
+            // Find opening quote on the current line, tracking all quote types
+            // so earlier strings containing `q` don't confuse the scan.
+            let line_start = src[..cursor].rfind('\n').map_or(0, |p| p + 1);
+            let mut active_quote: Option<(u8, usize)> = None;
+            let mut i = line_start;
+            while i < cursor {
+                let c = b[i];
+                if let Some((aq, _)) = active_quote {
+                    if c == b'\\' {
+                        i = (i + 2).min(cursor);
+                        continue;
+                    }
+                    if c == aq {
+                        active_quote = None;
+                    }
+                    i += 1;
+                } else if c == b'"' || c == b'\'' || c == b'`' {
+                    active_quote = Some((c, i));
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            let quote_pos = match active_quote {
+                Some((aq, pos)) if aq == q as u8 => pos,
+                _ => return None,
+            };
+            let ctx = detect_string_call_ctx(src, quote_pos)?;
+            let replace_start = quote_pos + 1;
+            let mut word_end = cursor;
+            while word_end < b.len() && b[word_end] != q as u8 && b[word_end] != b'\n' {
+                word_end += 1;
+            }
+            let prefix = src[replace_start..cursor].to_string();
+            return Some((
+                CompletionSpan {
+                    replace_start,
+                    cursor,
+                    word_end,
+                    prefix,
+                },
+                ctx,
+            ));
+        }
+        CursorContext::Code => {}
+    }
+
+    // Extract identifier around cursor.
+    let mut replace_start = cursor;
+    while replace_start > 0 && is_ident_byte(b[replace_start - 1]) {
+        replace_start -= 1;
+    }
+    // If prefix starts with a digit (number literal like `123`), don't autocomplete identifiers.
+    if replace_start < cursor && b[replace_start].is_ascii_digit() {
+        return None;
+    }
+    let mut word_end = cursor;
+    while word_end < b.len() && is_ident_byte(b[word_end]) {
+        word_end += 1;
+    }
+    let prefix = src[replace_start..cursor].to_string();
+
+    // Look backward past horizontal whitespace for `.` or `:`.
+    let mut p = replace_start;
+    while p > 0 && matches!(b[p - 1], b' ' | b'\t') {
+        p -= 1;
+    }
+
+    if p > 0 && b[p - 1] == b'.' {
+        // Ignore `..` (concat) and `...` (varargs).
+        if p >= 2 && b[p - 2] == b'.' {
+            if !manual && prefix.is_empty() {
+                return None;
+            }
+            return Some((
+                CompletionSpan {
+                    replace_start,
+                    cursor,
+                    word_end,
+                    prefix,
+                },
+                CompletionCtx::Identifier,
+            ));
+        }
+        // Ignore float literals like `12.` or `3.14`.
+        let before_dot = scan_significant(&src[..p - 1]);
+        if before_dot.last().is_some_and(|t| t.tok == Tok::Num) {
+            return None;
+        }
+        return Some((
+            CompletionSpan {
+                replace_start,
+                cursor,
+                word_end,
+                prefix,
+            },
+            CompletionCtx::Member {
+                op: AccessOp::Dot,
+                receiver_end: p - 1,
+            },
+        ));
+    }
+
+    if p > 0 && b[p - 1] == b':' {
+        // Ignore `::` (Luau type cast) -> treat as type annotation!
+        if p >= 2 && b[p - 2] == b':' {
+            return Some((
+                CompletionSpan {
+                    replace_start,
+                    cursor,
+                    word_end,
+                    prefix,
+                },
+                CompletionCtx::TypeAnnotation,
+            ));
+        }
+        if is_type_annotation_colon(src, p - 1) {
+            return Some((
+                CompletionSpan {
+                    replace_start,
+                    cursor,
+                    word_end,
+                    prefix,
+                },
+                CompletionCtx::TypeAnnotation,
+            ));
+        }
+        return Some((
+            CompletionSpan {
+                replace_start,
+                cursor,
+                word_end,
+                prefix,
+            },
+            CompletionCtx::Member {
+                op: AccessOp::Colon,
+                receiver_end: p - 1,
+            },
+        ));
+    }
+
+    // Bare identifier: only auto-trigger on-type once at least 1 char is typed.
+    if !manual && prefix.is_empty() {
+        return None;
+    }
+
+    Some((
+        CompletionSpan {
+            replace_start,
+            cursor,
+            word_end,
+            prefix,
+        },
+        CompletionCtx::Identifier,
+    ))
+}
+
+// ------------------------------------------------------------------ type inference & script index
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InferredType {
+    Class(String),
+    DomInstance(Ref, String),
+    Datatype(String),
+    Signal,
+    Library(String),
+    EnumRoot,
+    EnumType(String),
+    Table(String),
+}
+
+impl InferredType {
+    fn display_name(&self) -> String {
+        match self {
+            InferredType::Class(c) => c.clone(),
+            InferredType::DomInstance(_, c) => c.clone(),
+            InferredType::Datatype(d) => d.clone(),
+            InferredType::Signal => "RBXScriptSignal".to_string(),
+            InferredType::Library(l) => l.clone(),
+            InferredType::EnumRoot => "Enums".to_string(),
+            InferredType::EnumType(e) => format!("Enum.{e}"),
+            InferredType::Table(_) => "table".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LocalSym {
+    name: String,
+    kind: ItemKind,
+    detail: String,
+    pos: usize,
+}
+
+#[derive(Debug, Clone)]
+struct TableMember {
+    name: String,
+    kind: ItemKind,
+    detail: String,
+}
+
+#[derive(Debug, Default)]
+struct ScriptIndex {
+    symbols: Vec<LocalSym>,
+    var_types: HashMap<String, InferredType>,
+    table_members: HashMap<String, Vec<TableMember>>,
+    type_aliases: Vec<String>,
+}
+
+fn unquote_string(s: &str) -> Option<&str> {
+    if s.len() >= 2 {
+        let b = s.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return Some(&s[1..s.len() - 1]);
+        }
+    }
+    None
+}
+
+fn resolve_type_name(name: &str, api_db: Option<&Api>) -> Option<InferredType> {
+    if name == "RBXScriptSignal" {
+        return Some(InferredType::Signal);
+    }
+    if is_known_datatype(name) || name == "string" {
+        return Some(InferredType::Datatype(name.to_string()));
+    }
+    if let Some(api_db) = api_db {
+        if api_db.classes.contains_key(name) {
+            return Some(InferredType::Class(name.to_string()));
+        }
+    } else if COMMON_CLASSES.contains(&name) || COMMON_SERVICES.contains(&name) {
+        return Some(InferredType::Class(name.to_string()));
+    }
+    None
+}
+
+fn find_dom_child_by_name(dom: &WeakDom, parent: Ref, name: &str) -> Option<(Ref, String)> {
+    let inst = dom.get_by_ref(parent)?;
+    for &child_ref in inst.children() {
+        if let Some(child) = dom.get_by_ref(child_ref) {
+            if child.name == name {
+                return Some((child_ref, child.class.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn find_dom_child_by_class(dom: &WeakDom, parent: Ref, class: &str) -> Option<(Ref, String)> {
+    let inst = dom.get_by_ref(parent)?;
+    for &child_ref in inst.children() {
+        if let Some(child) = dom.get_by_ref(child_ref) {
+            if child.class.as_str() == class {
+                return Some((child_ref, child.class.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn workspace_type(dom: Option<&WeakDom>) -> InferredType {
+    if let Some(dom) = dom {
+        if let Some((r, c)) = find_dom_child_by_class(dom, dom.root_ref(), "Workspace") {
+            return InferredType::DomInstance(r, c);
+        }
+    }
+    InferredType::Class("Workspace".to_string())
+}
+
+fn game_type(dom: Option<&WeakDom>) -> InferredType {
+    if let Some(dom) = dom {
+        return InferredType::DomInstance(dom.root_ref(), "DataModel".to_string());
+    }
+    InferredType::Class("DataModel".to_string())
+}
+
+fn script_type(dom: Option<&WeakDom>, script_ref: Option<Ref>) -> InferredType {
+    if let (Some(dom), Some(r)) = (dom, script_ref) {
+        if let Some(inst) = dom.get_by_ref(r) {
+            return InferredType::DomInstance(r, inst.class.to_string());
+        }
+    }
+    InferredType::Class("Script".to_string())
+}
+
+fn service_type(service_name: &str, dom: Option<&WeakDom>) -> InferredType {
+    if let Some(dom) = dom {
+        if let Some((r, c)) = find_dom_child_by_class(dom, dom.root_ref(), service_name) {
+            return InferredType::DomInstance(r, c);
+        }
+    }
+    InferredType::Class(service_name.to_string())
+}
+
+fn is_service_class(name: &str, api_db: Option<&Api>) -> bool {
+    if let Some(api_db) = api_db {
+        api_db.classes.get(name).is_some_and(|c| c.service)
+    } else {
+        COMMON_SERVICES.contains(&name)
+    }
+}
+
+/// Resolves a single member step (`base.member` or `base:method(arg)`).
+fn step_type(
+    base: &InferredType,
+    op: AccessOp,
+    member: &str,
+    first_str_arg: Option<&str>,
+    dom: Option<&WeakDom>,
+    api_db: Option<&Api>,
+) -> Option<InferredType> {
+    match op {
+        AccessOp::Colon => {
+            // Method calls on DataModel / Instance / Signal / Datatypes.
+            match base {
+                InferredType::DomInstance(r, class) => match member {
+                    "GetService" | "FindService" if class == "DataModel" => {
+                        first_str_arg.map(|s| service_type(s, dom))
+                    }
+                    "Clone" => Some(InferredType::Class(class.clone())),
+                    "FindFirstChild" | "WaitForChild" => {
+                        if let (Some(dom), Some(name)) = (dom, first_str_arg) {
+                            if let Some((cr, cc)) = find_dom_child_by_name(dom, *r, name) {
+                                return Some(InferredType::DomInstance(cr, cc));
+                            }
+                        }
+                        Some(InferredType::Class("Instance".to_string()))
+                    }
+                    "FindFirstChildOfClass"
+                    | "FindFirstChildWhichIsA"
+                    | "FindFirstAncestorOfClass"
+                    | "FindFirstAncestorWhichIsA" => {
+                        first_str_arg.map(|c| InferredType::Class(c.to_string()))
+                    }
+                    "Create" if class == "TweenService" => {
+                        Some(InferredType::Class("Tween".to_string()))
+                    }
+                    "Raycast" if class == "Workspace" => {
+                        Some(InferredType::Datatype("RaycastResult".to_string()))
+                    }
+                    "GetPropertyChangedSignal" | "GetAttributeChangedSignal" => {
+                        Some(InferredType::Signal)
+                    }
+                    _ => None,
+                },
+                InferredType::Class(class) => match member {
+                    "GetService" | "FindService" if class == "DataModel" => {
+                        first_str_arg.map(|s| service_type(s, dom))
+                    }
+                    "Clone" => Some(InferredType::Class(class.clone())),
+                    "FindFirstChild" | "WaitForChild" => {
+                        Some(InferredType::Class("Instance".to_string()))
+                    }
+                    "FindFirstChildOfClass"
+                    | "FindFirstChildWhichIsA"
+                    | "FindFirstAncestorOfClass"
+                    | "FindFirstAncestorWhichIsA" => {
+                        first_str_arg.map(|c| InferredType::Class(c.to_string()))
+                    }
+                    "Create" if class == "TweenService" => {
+                        Some(InferredType::Class("Tween".to_string()))
+                    }
+                    "Raycast" if class == "Workspace" => {
+                        Some(InferredType::Datatype("RaycastResult".to_string()))
+                    }
+                    "GetPropertyChangedSignal" | "GetAttributeChangedSignal" => {
+                        Some(InferredType::Signal)
+                    }
+                    _ => None,
+                },
+                InferredType::Signal => match member {
+                    "Connect" | "Once" | "ConnectParallel" => {
+                        Some(InferredType::Datatype("RBXScriptConnection".to_string()))
+                    }
+                    _ => None,
+                },
+                InferredType::Datatype(dt) => match (dt.as_str(), member) {
+                    ("Vector3", "Cross" | "Lerp" | "Abs" | "Ceil" | "Floor" | "Sign" | "Max" | "Min") => {
+                        Some(InferredType::Datatype("Vector3".to_string()))
+                    }
+                    ("Vector2", "Lerp" | "Abs" | "Ceil" | "Floor" | "Sign" | "Max" | "Min") => {
+                        Some(InferredType::Datatype("Vector2".to_string()))
+                    }
+                    ("CFrame", "Inverse" | "Lerp" | "Orthonormalize" | "ToWorldSpace" | "ToObjectSpace") => {
+                        Some(InferredType::Datatype("CFrame".to_string()))
+                    }
+                    ("CFrame", "PointToWorldSpace" | "PointToObjectSpace" | "VectorToWorldSpace" | "VectorToObjectSpace") => {
+                        Some(InferredType::Datatype("Vector3".to_string()))
+                    }
+                    ("Color3", "Lerp") => Some(InferredType::Datatype("Color3".to_string())),
+                    ("UDim2", "Lerp") => Some(InferredType::Datatype("UDim2".to_string())),
+                    ("Random", "NextUnitVector") => Some(InferredType::Datatype("Vector3".to_string())),
+                    ("Random", "Clone") => Some(InferredType::Datatype("Random".to_string())),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        AccessOp::Dot => match base {
+            InferredType::Library(lib) => {
+                if lib == "Instance" && member == "new" {
+                    return first_str_arg.map(|c| InferredType::Class(c.to_string()));
+                }
+                if is_known_datatype(lib) {
+                    return Some(InferredType::Datatype(lib.clone()));
+                }
+                None
+            }
+            InferredType::EnumRoot => Some(InferredType::EnumType(member.to_string())),
+            InferredType::DomInstance(r, class) => {
+                if member == "Parent" {
+                    if let Some(dom) = dom {
+                        if let Some(inst) = dom.get_by_ref(*r) {
+                            let p = inst.parent();
+                            if let Some(parent) = dom.get_by_ref(p) {
+                                return Some(InferredType::DomInstance(p, parent.class.to_string()));
+                            }
+                        }
+                    }
+                    return Some(InferredType::Class("Instance".to_string()));
+                }
+                // Check API member first (property or event).
+                if let Some(api_db) = api_db {
+                    if let Some((_, m)) = api_db.lookup(class, member) {
+                        match m.kind {
+                            ApiKind::Event => return Some(InferredType::Signal),
+                            ApiKind::Property => {
+                                if let Some(vc) = &m.value_class {
+                                    return Some(InferredType::Class(vc.clone()));
+                                }
+                                if let Some(dt) = known_property_datatype(class, member) {
+                                    return Some(InferredType::Datatype(dt.to_string()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Check DOM child by name!
+                if let Some(dom) = dom {
+                    if let Some((cr, cc)) = find_dom_child_by_name(dom, *r, member) {
+                        return Some(InferredType::DomInstance(cr, cc));
+                    }
+                }
+                // On DataModel, allow `game.Players`, `game.TweenService`, etc.
+                if class == "DataModel" && is_service_class(member, api_db) {
+                    return Some(service_type(member, dom));
+                }
+                if let Some(dt) = known_property_datatype(class, member) {
+                    return Some(InferredType::Datatype(dt.to_string()));
+                }
+                None
+            }
+            InferredType::Class(class) => {
+                if let Some(api_db) = api_db {
+                    if let Some((_, m)) = api_db.lookup(class, member) {
+                        match m.kind {
+                            ApiKind::Event => return Some(InferredType::Signal),
+                            ApiKind::Property => {
+                                if let Some(vc) = &m.value_class {
+                                    return Some(InferredType::Class(vc.clone()));
+                                }
+                                if let Some(dt) = known_property_datatype(class, member) {
+                                    return Some(InferredType::Datatype(dt.to_string()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if class == "DataModel" && is_service_class(member, api_db) {
+                    return Some(service_type(member, dom));
+                }
+                if let Some(dt) = known_property_datatype(class, member) {
+                    return Some(InferredType::Datatype(dt.to_string()));
+                }
+                None
+            }
+            InferredType::Datatype(dt) => match (dt.as_str(), member) {
+                ("Vector3", "Unit") => Some(InferredType::Datatype("Vector3".to_string())),
+                ("Vector2", "Unit") => Some(InferredType::Datatype("Vector2".to_string())),
+                ("CFrame", "Position" | "LookVector" | "RightVector" | "UpVector" | "XVector" | "YVector" | "ZVector") => {
+                    Some(InferredType::Datatype("Vector3".to_string()))
+                }
+                ("CFrame", "Rotation") => Some(InferredType::Datatype("CFrame".to_string())),
+                ("BrickColor", "Color") => Some(InferredType::Datatype("Color3".to_string())),
+                ("UDim2", "X" | "Y" | "Width" | "Height") => {
+                    Some(InferredType::Datatype("UDim".to_string()))
+                }
+                ("Ray", "Origin" | "Direction") => Some(InferredType::Datatype("Vector3".to_string())),
+                ("Ray", "Unit") => Some(InferredType::Datatype("Ray".to_string())),
+                ("Rect", "Min" | "Max") => Some(InferredType::Datatype("Vector2".to_string())),
+                ("RaycastResult", "Instance") => Some(InferredType::Class("BasePart".to_string())),
+                ("RaycastResult", "Position" | "Normal") => {
+                    Some(InferredType::Datatype("Vector3".to_string()))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+    }
+}
+
+/// Evaluates a postfix chain starting at `tokens[start..end]`, e.g.
+/// `game:GetService("TweenService")`, `script.Parent.Part.Touched`, `Instance.new("Part")`.
+fn eval_chain(
+    tokens: &[ScanTok<'_>],
+    index: &ScriptIndex,
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+    api_db: Option<&Api>,
+) -> Option<InferredType> {
+    if tokens.is_empty() {
+        return None;
+    }
+    // Literal string or table.
+    if tokens.len() == 1 && tokens[0].tok == Tok::Str {
+        return Some(InferredType::Datatype("string".to_string()));
+    }
+
+    // Resolve root identifier.
+    let root = tokens[0].text;
+    let mut cur = if let Some(t) = index.var_types.get(root) {
+        t.clone()
+    } else {
+        match root {
+            "game" => game_type(dom),
+            "workspace" | "Workspace" => workspace_type(dom),
+            "script" => script_type(dom, script_ref),
+            "Enum" => InferredType::EnumRoot,
+            lib if is_library_name(lib) => InferredType::Library(lib.to_string()),
+            _ => return None,
+        }
+    };
+
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let sep = tokens[i].text;
+        let op = match sep {
+            "." => AccessOp::Dot,
+            ":" => AccessOp::Colon,
+            "(" => {
+                // Skip call args directly on root (not expected here).
+                i = skip_balanced(tokens, i, "(", ")");
+                continue;
+            }
+            _ => break,
+        };
+        let Some(member_tok) = tokens.get(i + 1) else {
+            break;
+        };
+        let member = member_tok.text;
+        i += 2;
+
+        // Check for immediate call arguments `("Arg", ...)`.
+        let mut first_str_arg = None;
+        if i < tokens.len() && tokens[i].text == "(" {
+            if let Some(arg_tok) = tokens.get(i + 1) {
+                if arg_tok.tok == Tok::Str {
+                    first_str_arg = unquote_string(arg_tok.text);
+                }
+            }
+            i = skip_balanced(tokens, i, "(", ")");
+        } else if i < tokens.len() && tokens[i].tok == Tok::Str {
+            // Luau allows `game:GetService "TweenService"` without parens.
+            first_str_arg = unquote_string(tokens[i].text);
+            i += 1;
+        }
+
+        cur = step_type(&cur, op, member, first_str_arg, dom, api_db)?;
+    }
+    Some(cur)
+}
+
+fn skip_balanced(tokens: &[ScanTok<'_>], open_idx: usize, open: &str, close: &str) -> usize {
+    let mut depth = 0usize;
+    let mut j = open_idx;
+    while j < tokens.len() {
+        if tokens[j].text == open {
+            depth += 1;
+        } else if tokens[j].text == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return j + 1;
+            }
+        }
+        j += 1;
+    }
+    tokens.len()
+}
+
+/// Extracts the postfix chain tokens ending at the end of `tokens`.
+fn extract_trailing_chain<'a>(tokens: &'a [ScanTok<'a>]) -> &'a [ScanTok<'a>] {
+    if tokens.is_empty() {
+        return &[];
+    }
+    let mut idx = tokens.len();
+    loop {
+        if idx == 0 {
+            break;
+        }
+        let prev = &tokens[idx - 1];
+        if prev.text == ")" || prev.text == "]" {
+            let (open, close) = if prev.text == ")" { ("(", ")") } else { ("[", "]") };
+            let mut depth = 0usize;
+            let mut j = idx;
+            let mut matched = false;
+            while j > 0 {
+                j -= 1;
+                if tokens[j].text == close {
+                    depth += 1;
+                } else if tokens[j].text == open {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        idx = j;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                break;
+            }
+            // After matching `(...)`, expect an identifier or string before it.
+            if idx > 0 && matches!(tokens[idx - 1].tok, Tok::Plain | Tok::Global) {
+                idx -= 1;
+            } else {
+                break;
+            }
+        } else if matches!(prev.tok, Tok::Plain | Tok::Global | Tok::Str) {
+            idx -= 1;
+        } else {
+            break;
+        }
+
+        // If preceded by `.` or `:`, continue backward through the chain.
+        if idx > 0 && matches!(tokens[idx - 1].text, "." | ":") {
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    &tokens[idx..]
+}
+
+/// Scans `src` for local variables, functions, parameters, loop variables,
+/// type aliases, table fields, and inferred variable types.
+fn build_script_index(
+    src: &str,
+    cursor: usize,
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+    api_db: Option<&Api>,
+) -> ScriptIndex {
+    let tokens = scan_significant(src);
+    let mut idx = ScriptIndex::default();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let t = &tokens[i];
+
+        // `export type Name = ...` or `type Name = ...`
+        if t.tok == Tok::Keyword && t.text == "type" {
+            if let Some(name_tok) = tokens.get(i + 1) {
+                if matches!(name_tok.tok, Tok::Plain | Tok::Global)
+                    && tokens.get(i + 2).is_some_and(|n| n.text == "=" || n.text == "<")
+                {
+                    idx.type_aliases.push(name_tok.text.to_string());
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        // `local function name(params...)`
+        if t.tok == Tok::Keyword
+            && t.text == "local"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| n.tok == Tok::Keyword && n.text == "function")
+        {
+            if let Some(name_tok) = tokens.get(i + 2) {
+                if matches!(name_tok.tok, Tok::Plain | Tok::Global) {
+                    let (params, next_i) = parse_param_list(&tokens, i + 3, api_db);
+                    let sig = format!(
+                        "({})",
+                        params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
+                    );
+                    idx.symbols.push(LocalSym {
+                        name: name_tok.text.to_string(),
+                        kind: ItemKind::Function,
+                        detail: format!("local function{sig}"),
+                        pos: name_tok.range.start,
+                    });
+                    for (pname, pty) in params {
+                        let detail = match &pty {
+                            Some(ty) => format!("param : {}", ty.display_name()),
+                            None => "param".to_string(),
+                        };
+                        if name_tok.range.start <= cursor {
+                            if let Some(ty) = pty {
+                                idx.var_types.insert(pname.clone(), ty);
+                            }
+                        }
+                        idx.symbols.push(LocalSym {
+                            name: pname,
+                            kind: ItemKind::Local,
+                            detail,
+                            pos: name_tok.range.start,
+                        });
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+
+        // `function foo(...)` / `function T.foo(...)` / `function T:bar(...)`
+        if t.tok == Tok::Keyword && t.text == "function" {
+            if let Some(first) = tokens.get(i + 1) {
+                if matches!(first.tok, Tok::Plain | Tok::Global) {
+                    if let (Some(sep), Some(member)) = (tokens.get(i + 2), tokens.get(i + 3)) {
+                        if matches!(sep.text, "." | ":")
+                            && matches!(member.tok, Tok::Plain | Tok::Global)
+                        {
+                            let (params, next_i) = parse_param_list(&tokens, i + 4, api_db);
+                            let sig = format!(
+                                "({})",
+                                params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
+                            );
+                            let mkind = if sep.text == ":" {
+                                ItemKind::Method
+                            } else {
+                                ItemKind::Function
+                            };
+                            idx.table_members
+                                .entry(first.text.to_string())
+                                .or_default()
+                                .push(TableMember {
+                                    name: member.text.to_string(),
+                                    kind: mkind,
+                                    detail: format!("{}{}{}{}", first.text, sep.text, member.text, sig),
+                                });
+                            if sep.text == ":" && first.range.start <= cursor {
+                                idx.var_types
+                                    .insert("self".to_string(), InferredType::Table(first.text.to_string()));
+                            }
+                            for (pname, pty) in params {
+                                let detail = match &pty {
+                                    Some(ty) => format!("param : {}", ty.display_name()),
+                                    None => "param".to_string(),
+                                };
+                                if first.range.start <= cursor {
+                                    if let Some(ty) = pty {
+                                        idx.var_types.insert(pname.clone(), ty);
+                                    }
+                                }
+                                idx.symbols.push(LocalSym {
+                                    name: pname,
+                                    kind: ItemKind::Local,
+                                    detail,
+                                    pos: first.range.start,
+                                });
+                            }
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                    // Plain `function foo(...)`
+                    let (params, next_i) = parse_param_list(&tokens, i + 2, api_db);
+                    let sig = format!(
+                        "({})",
+                        params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
+                    );
+                    idx.symbols.push(LocalSym {
+                        name: first.text.to_string(),
+                        kind: ItemKind::Function,
+                        detail: format!("function{sig}"),
+                        pos: first.range.start,
+                    });
+                    for (pname, pty) in params {
+                        let detail = match &pty {
+                            Some(ty) => format!("param : {}", ty.display_name()),
+                            None => "param".to_string(),
+                        };
+                        if first.range.start <= cursor {
+                            if let Some(ty) = pty {
+                                idx.var_types.insert(pname.clone(), ty);
+                            }
+                        }
+                        idx.symbols.push(LocalSym {
+                            name: pname,
+                            kind: ItemKind::Local,
+                            detail,
+                            pos: first.range.start,
+                        });
+                    }
+                    i = next_i;
+                    continue;
+                } else if first.text == "(" {
+                    // Anonymous function `function(a, b)`
+                    let (params, next_i) = parse_param_list(&tokens, i + 1, api_db);
+                    for (pname, pty) in params {
+                        let detail = match &pty {
+                            Some(ty) => format!("param : {}", ty.display_name()),
+                            None => "param".to_string(),
+                        };
+                        if t.range.start <= cursor {
+                            if let Some(ty) = pty {
+                                idx.var_types.insert(pname.clone(), ty);
+                            }
+                        }
+                        idx.symbols.push(LocalSym {
+                            name: pname,
+                            kind: ItemKind::Local,
+                            detail,
+                            pos: t.range.start,
+                        });
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+
+        // `local a[: Type], b[: Type] = rhs`
+        if t.tok == Tok::Keyword && t.text == "local" {
+            let mut j = i + 1;
+            let mut bindings: Vec<(String, Option<InferredType>, usize)> = Vec::new();
+            while j < tokens.len() {
+                if !matches!(tokens[j].tok, Tok::Plain | Tok::Global) {
+                    break;
+                }
+                let vname = tokens[j].text.to_string();
+                let vpos = tokens[j].range.start;
+                j += 1;
+                let mut ann = None;
+                if tokens.get(j).is_some_and(|tk| tk.text == ":") {
+                    j += 1;
+                    if let Some(type_tok) = tokens.get(j) {
+                        ann = resolve_type_name(type_tok.text, api_db);
+                        j += 1;
+                        // Skip optional `?` (nullable type) or generic `<...>`.
+                        if tokens.get(j).is_some_and(|tk| tk.text == "?") {
+                            j += 1;
+                        }
+                    }
+                }
+                bindings.push((vname, ann, vpos));
+                if tokens.get(j).is_some_and(|tk| tk.text == ",") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if !bindings.is_empty() {
+                let mut first_rhs_ty: Option<InferredType> = None;
+                let mut first_is_fn = false;
+                if tokens.get(j).is_some_and(|tk| tk.text == "=") {
+                    let rhs_start = j + 1;
+                    let rhs_end = find_expr_end(&tokens, rhs_start);
+                    let rhs = &tokens[rhs_start..rhs_end];
+                    if let Some(first_tok) = rhs.first() {
+                        if first_tok.tok == Tok::Keyword && first_tok.text == "function" {
+                            first_is_fn = true;
+                        } else if first_tok.text == "{" {
+                            let tbl_name = bindings[0].0.clone();
+                            let fields = scan_table_literal_fields(rhs);
+                            idx.table_members.entry(tbl_name.clone()).or_default().extend(fields);
+                            first_rhs_ty = Some(InferredType::Table(tbl_name));
+                        } else {
+                            first_rhs_ty = eval_chain(rhs, &idx, dom, script_ref, api_db);
+                        }
+                    }
+                }
+
+                for (bi, (vname, ann, vpos)) in bindings.into_iter().enumerate() {
+                    let inferred = ann.or_else(|| if bi == 0 { first_rhs_ty.clone() } else { None });
+                    let kind = if bi == 0 && first_is_fn {
+                        ItemKind::Function
+                    } else {
+                        ItemKind::Local
+                    };
+                    let detail = match (&inferred, kind) {
+                        (Some(ty), _) => format!("local : {}", ty.display_name()),
+                        (None, ItemKind::Function) => "local function".to_string(),
+                        (None, _) => "local".to_string(),
+                    };
+                    if let Some(ty) = inferred {
+                        if vpos <= cursor || !idx.var_types.contains_key(&vname) {
+                            idx.var_types.insert(vname.clone(), ty);
+                        }
+                    }
+                    idx.symbols.push(LocalSym {
+                        name: vname,
+                        kind,
+                        detail,
+                        pos: vpos,
+                    });
+                }
+                i = j;
+                continue;
+            }
+        }
+
+        // `for i = ...` or `for k, v in ...`
+        if t.tok == Tok::Keyword && t.text == "for" {
+            let mut j = i + 1;
+            while j < tokens.len() && matches!(tokens[j].tok, Tok::Plain | Tok::Global) {
+                let vname = tokens[j].text.to_string();
+                let vpos = tokens[j].range.start;
+                idx.symbols.push(LocalSym {
+                    name: vname,
+                    kind: ItemKind::Local,
+                    detail: "loop var".to_string(),
+                    pos: vpos,
+                });
+                j += 1;
+                if tokens.get(j).is_some_and(|tk| tk.text == ":") {
+                    j += 2; // skip `: Type`
+                }
+                if tokens.get(j).is_some_and(|tk| tk.text == ",") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            i = j;
+            continue;
+        }
+
+        // Table field assignment `T.field = ...`
+        if matches!(t.tok, Tok::Plain | Tok::Global)
+            && tokens.get(i + 1).is_some_and(|tk| tk.text == ".")
+            && tokens
+                .get(i + 2)
+                .is_some_and(|tk| matches!(tk.tok, Tok::Plain | Tok::Global))
+            && tokens.get(i + 3).is_some_and(|tk| tk.text == "=")
+        {
+            let tbl = t.text.to_string();
+            let field = tokens[i + 2].text.to_string();
+            let is_fn = tokens
+                .get(i + 4)
+                .is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "function");
+            idx.table_members.entry(tbl.clone()).or_default().push(TableMember {
+                name: field,
+                kind: if is_fn { ItemKind::Function } else { ItemKind::Field },
+                detail: if is_fn {
+                    format!("{tbl} function")
+                } else {
+                    format!("{tbl} field")
+                },
+            });
+            i += 4;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    idx
+}
+
+fn parse_param_list(
+    tokens: &[ScanTok<'_>],
+    start: usize,
+    api_db: Option<&Api>,
+) -> (Vec<(String, Option<InferredType>)>, usize) {
+    let mut params = Vec::new();
+    if tokens.get(start).is_none_or(|t| t.text != "(") {
+        return (params, start);
+    }
+    let mut j = start + 1;
+    let mut depth = 1usize;
+    while j < tokens.len() && depth > 0 {
+        match tokens[j].text {
+            "(" => depth += 1,
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    j += 1;
+                    break;
+                }
+            }
+            "," => {}
+            name if depth == 1 && matches!(tokens[j].tok, Tok::Plain | Tok::Global) => {
+                let mut ann = None;
+                if tokens.get(j + 1).is_some_and(|tk| tk.text == ":") {
+                    if let Some(tt) = tokens.get(j + 2) {
+                        ann = resolve_type_name(tt.text, api_db);
+                    }
+                    j += 2;
+                    // Skip complex type annotations until `,` or `)` at depth 1.
+                    while j + 1 < tokens.len()
+                        && !matches!(tokens[j + 1].text, "," | ")")
+                    {
+                        j += 1;
+                    }
+                }
+                params.push((name.to_string(), ann));
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    (params, j)
+}
+
+fn find_expr_end(tokens: &[ScanTok<'_>], start: usize) -> usize {
+    let mut j = start;
+    let mut depth = 0usize;
+    while j < tokens.len() {
+        let tk = &tokens[j];
+        match tk.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            "," | ";" if depth == 0 => break,
+            _ if depth == 0 && tk.tok == Tok::Keyword => {
+                if matches!(
+                    tk.text,
+                    "local" | "function" | "if" | "for" | "while" | "repeat" | "return"
+                        | "end" | "else" | "elseif" | "until" | "do" | "then" | "type" | "export"
+                ) {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        // Stop if a new statement starts on the next line (no operator connecting).
+        if depth == 0 && j > start {
+            let prev = &tokens[j - 1];
+            let continues = matches!(prev.text, "." | ":" | "(" | "[" | "{" | "+" | "-" | "*" | "/" | "..")
+                || matches!(tk.text, "." | ":" | "(" | "[");
+            if !continues {
+                break;
+            }
+        }
+        j += 1;
+    }
+    j
+}
+
+fn scan_table_literal_fields(tokens: &[ScanTok<'_>]) -> Vec<TableMember> {
+    let mut out = Vec::new();
+    if tokens.first().is_none_or(|t| t.text != "{") {
+        return out;
+    }
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].text {
+            "{" | "(" | "[" => depth += 1,
+            "}" | ")" | "]" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ if depth == 1 => {
+                if matches!(tokens[i].tok, Tok::Plain | Tok::Global)
+                    && tokens.get(i + 1).is_some_and(|tk| tk.text == "=")
+                {
+                    let is_fn = tokens
+                        .get(i + 2)
+                        .is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "function");
+                    out.push(TableMember {
+                        name: tokens[i].text.to_string(),
+                        kind: if is_fn { ItemKind::Function } else { ItemKind::Field },
+                        detail: if is_fn { "table function" } else { "table field" }.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+// ------------------------------------------------------------------ candidate generation
+
+/// Computes ranked completions for `(src, cursor)`.
+pub fn complete(
+    src: &str,
+    cursor: usize,
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+    plugin_items: &[(String, String)],
+    cfg: &Cfg,
+    manual: bool,
+) -> Option<(CompletionSpan, Vec<Item>)> {
+    let (span, ctx) = analyze_context(src, cursor, manual)?;
+    let api_db = api::get();
+    let index = build_script_index(src, cursor, dom, script_ref, api_db);
+    let mut raw: Vec<Item> = Vec::new();
+
+    match ctx {
+        CompletionCtx::Identifier => {
+            gather_identifier_candidates(&index, cursor, plugin_items, &mut raw);
+        }
+        CompletionCtx::Member { op, receiver_end } => {
+            let before = scan_significant(&src[..receiver_end]);
+            let chain = extract_trailing_chain(&before);
+            let recv_ty = eval_chain(chain, &index, dom, script_ref, api_db);
+            if let Some(ty) = recv_ty {
+                gather_member_candidates(&ty, op, &index, dom, api_db, cfg, &mut raw);
+            }
+            add_plugin_items(plugin_items, &mut raw);
+        }
+        CompletionCtx::ServiceString => {
+            gather_service_candidates(api_db, &mut raw);
+        }
+        CompletionCtx::CreatableClassString => {
+            gather_class_candidates(api_db, true, &mut raw);
+        }
+        CompletionCtx::ClassString => {
+            gather_class_candidates(api_db, false, &mut raw);
+        }
+        CompletionCtx::TypeAnnotation => {
+            gather_type_candidates(&index, api_db, &mut raw);
+        }
+    }
+
+    let items = filter_and_rank(raw, &span.prefix);
+    Some((span, items))
+}
+
+fn add_plugin_items(plugin_items: &[(String, String)], out: &mut Vec<Item>) {
+    for (label, insert) in plugin_items {
+        let mut item = Item::new(label.clone(), ItemKind::Plugin, "Plugin");
+        item.insert_text = insert.clone();
+        out.push(item);
+    }
+}
+
+fn gather_identifier_candidates(
+    index: &ScriptIndex,
+    cursor: usize,
+    plugin_items: &[(String, String)],
+    out: &mut Vec<Item>,
+) {
+    // 1. Local script identifiers (prioritize those declared before cursor).
+    for sym in &index.symbols {
+        let mut item = Item::new(sym.name.clone(), sym.kind, sym.detail.clone());
+        item.sort_boost = if sym.pos <= cursor { 30 } else { 5 };
+        out.push(item);
+    }
+
+    // 2. Luau keywords.
+    for &kw in LUAU_KEYWORDS {
+        out.push(Item::new(kw, ItemKind::Keyword, "keyword"));
+    }
+
+    // 3. Luau & Roblox globals.
+    for &(name, kind, detail) in LUAU_GLOBALS {
+        out.push(Item::new(name, kind, detail));
+    }
+
+    // 4. Plugin-provided completions.
+    add_plugin_items(plugin_items, out);
+
+    // 5. Active addon Snippet Pack items.
+    for snip in crate::addons::active_snippets() {
+        let mut item = Item::new(snip.prefix, ItemKind::Snippet, snip.description);
+        item.insert_text = snip.body;
+        out.push(item);
+    }
+}
+
+fn member_allowed(security: &str, cfg: &Cfg) -> bool {
+    if security == "None" {
+        return true;
+    }
+    cfg.show_plugin_methods && security == "PluginSecurity"
+}
+
+fn gather_class_members(
+    class: &str,
+    op: AccessOp,
+    api_db: Option<&Api>,
+    cfg: &Cfg,
+    out: &mut Vec<Item>,
+) {
+    let Some(api_db) = api_db else {
+        gather_fallback_instance_members(op, out);
+        return;
+    };
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut cur = Some(class);
+    let mut depth = 0i32;
+
+    while let Some(cname) = cur {
+        let Some(cinfo) = api_db.classes.get(cname) else {
+            break;
+        };
+        // Prefer members declared on the concrete class over distant superclasses.
+        let class_boost = (20 - depth * 4).max(0);
+        for mname in &cinfo.order {
+            if !seen.insert(mname.as_str()) {
+                continue;
+            }
+            let Some(m) = cinfo.members.get(mname) else {
+                continue;
+            };
+            if m.hidden || !member_allowed(&m.security, cfg) {
+                continue;
+            }
+            let item_kind = match (op, m.kind) {
+                (AccessOp::Dot, ApiKind::Property) => ItemKind::Property,
+                (AccessOp::Dot, ApiKind::Event) => ItemKind::Event,
+                (AccessOp::Dot, ApiKind::Callback) => ItemKind::Property,
+                (AccessOp::Colon, ApiKind::Function) => ItemKind::Method,
+                _ => continue,
+            };
+            let kind_word = match m.kind {
+                ApiKind::Property => "Property",
+                ApiKind::Event => "Event",
+                ApiKind::Callback => "Callback",
+                ApiKind::Function => "Method",
+            };
+            let mut item = Item::new(mname.clone(), item_kind, format!("{kind_word} · {cname}"));
+            item.deprecated = m.deprecated;
+            item.sort_boost = class_boost;
+            out.push(item);
+        }
+        cur = cinfo.superclass.as_deref();
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+    }
+}
+
+fn gather_member_candidates(
+    ty: &InferredType,
+    op: AccessOp,
+    index: &ScriptIndex,
+    dom: Option<&WeakDom>,
+    api_db: Option<&Api>,
+    cfg: &Cfg,
+    out: &mut Vec<Item>,
+) {
+    match ty {
+        InferredType::DomInstance(r, class) => {
+            // DOM children on `.` (valid Luau identifiers only).
+            if op == AccessOp::Dot {
+                if let Some(dom) = dom {
+                    if let Some(inst) = dom.get_by_ref(*r) {
+                        for &cr in inst.children() {
+                            if let Some(child) = dom.get_by_ref(cr) {
+                                if is_valid_ident(&child.name) {
+                                    let is_svc = class == "DataModel"
+                                        && is_service_class(child.class.as_str(), api_db);
+                                    let mut item = Item::new(
+                                        child.name.clone(),
+                                        if is_svc {
+                                            ItemKind::Service
+                                        } else {
+                                            ItemKind::Instance
+                                        },
+                                        format!("Child · {}", child.class),
+                                    );
+                                    item.sort_boost = 28;
+                                    out.push(item);
+                                }
+                            }
+                        }
+                    }
+                }
+                if class == "DataModel" {
+                    gather_service_candidates(api_db, out);
+                }
+            }
+            gather_class_members(class, op, api_db, cfg, out);
+        }
+        InferredType::Class(class) => {
+            if op == AccessOp::Dot && class == "DataModel" {
+                gather_service_candidates(api_db, out);
+            }
+            gather_class_members(class, op, api_db, cfg, out);
+        }
+        InferredType::Signal => {
+            if op == AccessOp::Colon {
+                for &(name, detail) in SIGNAL_METHODS {
+                    out.push(Item::new(name, ItemKind::Method, detail));
+                }
+            }
+        }
+        InferredType::Library(lib) => {
+            if op == AccessOp::Dot {
+                for &(name, kind, detail) in library_members(lib) {
+                    out.push(Item::new(name, kind, detail));
+                }
+            }
+        }
+        InferredType::Datatype(dt) => match op {
+            AccessOp::Dot => {
+                for &(name, detail) in datatype_properties(dt) {
+                    out.push(Item::new(name, ItemKind::Property, detail));
+                }
+            }
+            AccessOp::Colon => {
+                for &(name, detail) in datatype_methods(dt) {
+                    out.push(Item::new(name, ItemKind::Method, detail));
+                }
+            }
+        },
+        InferredType::EnumRoot => match op {
+            AccessOp::Dot => {
+                if let Some(api_db) = api_db {
+                    for ename in api_db.enums.keys() {
+                        out.push(Item::new(ename.clone(), ItemKind::Enum, "Enum"));
+                    }
+                } else {
+                    for &ename in FALLBACK_ENUMS {
+                        out.push(Item::new(ename, ItemKind::Enum, "Enum"));
+                    }
+                }
+            }
+            AccessOp::Colon => {
+                out.push(Item::new("GetEnums", ItemKind::Method, "Method · Enums"));
+            }
+        },
+        InferredType::EnumType(ename) => match op {
+            AccessOp::Dot => {
+                if let Some(api_db) = api_db {
+                    if let Some(items) = api_db.enums.get(ename) {
+                        for (iname, val) in items {
+                            out.push(Item::new(
+                                iname.clone(),
+                                ItemKind::EnumItem,
+                                format!("Enum.{ename} ({val})"),
+                            ));
+                        }
+                    }
+                }
+            }
+            AccessOp::Colon => {
+                for &(m, d) in &[
+                    ("GetEnumItems", "Method · Enum"),
+                    ("FromName", "Method · Enum"),
+                    ("FromValue", "Method · Enum"),
+                ] {
+                    out.push(Item::new(m, ItemKind::Method, d));
+                }
+            }
+        },
+        InferredType::Table(tname) => {
+            if let Some(members) = index.table_members.get(tname) {
+                for m in members {
+                    match (op, m.kind) {
+                        (AccessOp::Dot, _) => {
+                            let mut item = Item::new(m.name.clone(), m.kind, m.detail.clone());
+                            item.sort_boost = if m.kind == ItemKind::Method { 0 } else { 20 };
+                            out.push(item);
+                        }
+                        (AccessOp::Colon, ItemKind::Method | ItemKind::Function) => {
+                            let mut item = Item::new(m.name.clone(), m.kind, m.detail.clone());
+                            item.sort_boost = if m.kind == ItemKind::Method { 25 } else { 5 };
+                            out.push(item);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn gather_service_candidates(api_db: Option<&Api>, out: &mut Vec<Item>) {
+    if let Some(api_db) = api_db {
+        for cname in &api_db.class_order {
+            if api_db.classes.get(cname).is_some_and(|c| c.service) {
+                let mut item = Item::new(cname.clone(), ItemKind::Service, "Service");
+                if COMMON_SERVICES.contains(&cname.as_str()) {
+                    item.sort_boost = 24;
+                }
+                out.push(item);
+            }
+        }
+    } else {
+        for &svc in COMMON_SERVICES {
+            let mut item = Item::new(svc, ItemKind::Service, "Service");
+            item.sort_boost = 24;
+            out.push(item);
+        }
+    }
+}
+
+fn gather_class_candidates(api_db: Option<&Api>, creatable_only: bool, out: &mut Vec<Item>) {
+    if let Some(api_db) = api_db {
+        for cname in &api_db.class_order {
+            let Some(cinfo) = api_db.classes.get(cname) else {
+                continue;
+            };
+            if creatable_only && !cinfo.creatable {
+                continue;
+            }
+            let mut item = Item::new(
+                cname.clone(),
+                if cinfo.service {
+                    ItemKind::Service
+                } else {
+                    ItemKind::Class
+                },
+                if cinfo.service { "Service" } else { "Class" },
+            );
+            if COMMON_CLASSES.contains(&cname.as_str()) {
+                item.sort_boost = 20;
+            }
+            out.push(item);
+        }
+    } else {
+        for &cls in COMMON_CLASSES {
+            out.push(Item::new(cls, ItemKind::Class, "Class"));
+        }
+    }
+}
+
+fn gather_type_candidates(index: &ScriptIndex, api_db: Option<&Api>, out: &mut Vec<Item>) {
+    for &t in LUAU_PRIMITIVE_TYPES {
+        let mut item = Item::new(t, ItemKind::Type, "primitive type");
+        item.sort_boost = 25;
+        out.push(item);
+    }
+    for alias in &index.type_aliases {
+        let mut item = Item::new(alias.clone(), ItemKind::Type, "type alias");
+        item.sort_boost = 30;
+        out.push(item);
+    }
+    for &dt in KNOWN_DATATYPES {
+        let mut item = Item::new(dt, ItemKind::Class, "Datatype");
+        item.sort_boost = 18;
+        out.push(item);
+    }
+    out.push(Item::new("RBXScriptSignal", ItemKind::Class, "Datatype"));
+    gather_class_candidates(api_db, false, out);
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && is_ident_start(b[0]) && b.iter().all(|&c| is_ident_byte(c))
+}
+
+// ------------------------------------------------------------------ filtering & ranking
+
+/// Fuzzy & prefix match scorer. Returns `None` if `prefix` does not match `label`.
+pub fn match_score(label: &str, prefix: &str) -> Option<i32> {
+    if prefix.is_empty() {
+        return Some(0);
+    }
+    if label == prefix {
+        return Some(10_000);
+    }
+    if label.starts_with(prefix) {
+        let len_pen = (label.len() as i32).min(200);
+        return Some(8_500 - len_pen);
+    }
+    let lb = label.as_bytes();
+    let pb = prefix.as_bytes();
+    if lb.len() >= pb.len() && lb[..pb.len()].eq_ignore_ascii_case(pb) {
+        let len_pen = (label.len() as i32).min(200);
+        return Some(6_500 - len_pen);
+    }
+
+    // Subsequence match with camelCase / `_` boundary and consecutive bonuses.
+    let mut pi = 0usize;
+    let mut score = 2_000i32;
+    let mut prev_match: Option<usize> = None;
+
+    for (li, &ch) in lb.iter().enumerate() {
+        if pi >= pb.len() {
+            break;
+        }
+        if ch.eq_ignore_ascii_case(&pb[pi]) {
+            if li == 0 {
+                score += 400;
+            }
+            let is_boundary = li == 0
+                || lb[li - 1] == b'_'
+                || (ch.is_ascii_uppercase() && lb[li - 1].is_ascii_lowercase());
+            if is_boundary {
+                score += 300;
+            }
+            if let Some(pm) = prev_match {
+                if li == pm + 1 {
+                    score += 220;
+                } else {
+                    score -= ((li - pm) as i32).min(40) * 5;
+                }
+            }
+            if ch == pb[pi] {
+                score += 20;
+            }
+            prev_match = Some(li);
+            pi += 1;
+        }
+    }
+
+    if pi < pb.len() {
+        return None;
+    }
+    score -= (label.len() as i32).min(200) * 2;
+    Some(score)
+}
+
+fn filter_and_rank(raw: Vec<Item>, prefix: &str) -> Vec<Item> {
+    // Deduplicate by label, keeping the best-scoring entry.
+    let mut best: HashMap<String, (i32, Item)> = HashMap::with_capacity(raw.len());
+    for item in raw {
+        let Some(base) = match_score(&item.label, prefix) else {
+            continue;
+        };
+        // Penalize deprecated Roblox aliases (e.g. `getChildren`, `findFirstChild`,
+        // `clone`, `destroy`) strongly enough that canonical PascalCase methods
+        // always rank first even when the user types in lowercase.
+        let dep_pen = if item.deprecated { -3_500 } else { 0 };
+        let total = base + item.kind.base_priority() + item.sort_boost + dep_pen;
+        match best.get(&item.label) {
+            Some((prev, _)) if *prev >= total => {}
+            _ => {
+                best.insert(item.label.clone(), (total, item));
+            }
+        }
+    }
+
+    let mut ranked: Vec<(i32, Item)> = best.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.label.to_ascii_lowercase().cmp(&b.1.label.to_ascii_lowercase()))
+            .then_with(|| a.1.label.cmp(&b.1.label))
+    });
+    ranked.truncate(MAX_ITEMS);
+    ranked.into_iter().map(|(_, item)| item).collect()
+}
+
+// ------------------------------------------------------------------ applying completions
+
+fn is_zero_arg_callable(name: &str, detail: &str) -> bool {
+    let sig_part = detail
+        .split("->")
+        .next()
+        .and_then(|s| s.split('→').next())
+        .unwrap_or("");
+    if sig_part.contains("()") {
+        return true;
+    }
+    matches!(
+        name,
+        "GetChildren"
+            | "GetDescendants"
+            | "Clone"
+            | "Destroy"
+            | "ClearAllChildren"
+            | "GetFullName"
+            | "GetPlayers"
+            | "GetAttributes"
+            | "GetTags"
+            | "GetPivot"
+            | "GetExtentsSize"
+            | "GetMass"
+            | "GetMouse"
+            | "IsServer"
+            | "IsClient"
+            | "IsStudio"
+            | "IsRunning"
+            | "Play"
+            | "Stop"
+            | "Pause"
+            | "Cancel"
+            | "Disconnect"
+            | "tick"
+            | "clock"
+            | "time"
+    )
+}
+
+/// Applies `item` at `span` in `text`, returning `((sel_start, sel_end), optional_snippet_session)`.
+pub fn apply_completion_with_snippet(
+    text: &mut String,
+    span: &CompletionSpan,
+    item: &Item,
+    key: AcceptKey,
+    behavior: AcceptBehavior,
+    indent_unit: &str,
+) -> ((usize, usize), Option<super::snippets::SnippetSession>) {
+    let replace_start = span.replace_start.min(text.len());
+    let replace_end = if behavior.should_replace_word(key) {
+        span.word_end.min(text.len())
+    } else {
+        span.cursor.min(text.len())
+    }
+    .max(replace_start);
+
+    if item.kind == ItemKind::Snippet {
+        let line_start = text[..replace_start]
+            .rfind('\n')
+            .map_or(0, |p| p + 1);
+        let base_indent: String = text[line_start..replace_start]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let (expanded, sel, session) = super::snippets::expand_snippet(
+            &item.insert_text,
+            &base_indent,
+            indent_unit,
+            replace_start,
+        );
+        text.replace_range(replace_start..replace_end, &expanded);
+        return (sel, session);
+    }
+
+    let after_next = text[replace_end..].chars().next();
+    let auto_parens = matches!(item.kind, ItemKind::Function | ItemKind::Method)
+        && !item.insert_text.contains('(')
+        && !matches!(after_next, Some('(' | '"' | '\'' | '{'));
+    let pos = if auto_parens {
+        let mut ins = String::with_capacity(item.insert_text.len() + 2);
+        ins.push_str(&item.insert_text);
+        ins.push_str("()");
+        text.replace_range(replace_start..replace_end, &ins);
+        if is_zero_arg_callable(&item.label, &item.detail) {
+            replace_start + ins.len()
+        } else {
+            replace_start + item.insert_text.len() + 1
+        }
+    } else {
+        text.replace_range(replace_start..replace_end, &item.insert_text);
+        replace_start + item.insert_text.len()
+    };
+    ((pos, pos), None)
+}
+
+/// Applies `item` at `span` in `text`, returning the new caret byte offset.
+#[allow(dead_code)]
+pub fn apply_completion(
+    text: &mut String,
+    span: &CompletionSpan,
+    item: &Item,
+    key: AcceptKey,
+    behavior: AcceptBehavior,
+) -> usize {
+    apply_completion_with_snippet(text, span, item, key, behavior, "\t").0 .1
+}
+
+// ------------------------------------------------------------------ egui integration
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    None,
+    Navigated,
+    Dismissed,
+    ManualTrigger,
+    Accepted,
+}
+
+fn char_of(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+fn push_undo_snapshot(state: &mut egui::text_edit::TextEditState, text: &str) {
+    let Some(range) = state.cursor.char_range() else {
+        return;
+    };
+    let mut undoer = state.undoer();
+    undoer.add_undo(&(range, text.to_owned()));
+    state.set_undoer(undoer);
+}
+
+/// Applies the item at `idx` in `ac` to `text`, updating `egui::TextEditState`
+/// (cursor + undoer), starting any snippet tabstop session, and dismissing the popup.
+pub fn accept_index(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    text: &mut String,
+    ac: &mut State,
+    idx: usize,
+    key: AcceptKey,
+    cfg: &Cfg,
+    indent_unit: &str,
+    active_snippet: &mut Option<super::snippets::SnippetSession>,
+) -> bool {
+    let Some(item) = ac.items.get(idx).cloned() else {
+        return false;
+    };
+    let Some(span) = ac.span.clone() else {
+        return false;
+    };
+    if let Some(mut te_state) = egui::TextEdit::load_state(ctx, editor_id) {
+        push_undo_snapshot(&mut te_state, text);
+        let ((sel_a, sel_b), sess) =
+            apply_completion_with_snippet(text, &span, &item, key, cfg.acceptance, indent_unit);
+        let ca = CCursor::new(char_of(text, sel_a));
+        let cb = CCursor::new(char_of(text, sel_b));
+        let cr = if sel_a == sel_b {
+            CCursorRange::one(ca)
+        } else {
+            CCursorRange::two(ca, cb)
+        };
+        te_state.cursor.set_char_range(Some(cr));
+        te_state.store(ctx, editor_id);
+        *active_snippet = sess;
+    } else {
+        let (_, sess) =
+            apply_completion_with_snippet(text, &span, &item, key, cfg.acceptance, indent_unit);
+        *active_snippet = sess;
+    }
+    ac.dismiss();
+    true
+}
+
+/// Handles autocomplete keyboard shortcuts ahead of `indent`, `pairs`, and
+/// `egui::TextEdit`:
+/// - `Ctrl+Space` triggers completion manually (when `cfg.enabled`).
+/// - When popup is open: `Up`, `Down`, `PageUp`, `PageDown`, `Escape`, `Tab`, `Enter`.
+pub fn handle_keys(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    text: &mut String,
+    ac: &mut State,
+    cfg: &Cfg,
+    indent_unit: &str,
+    active_snippet: &mut Option<super::snippets::SnippetSession>,
+) -> KeyAction {
+    if !cfg.enabled {
+        if ac.open {
+            ac.dismiss();
+        }
+        return KeyAction::None;
+    }
+
+    let mut action = KeyAction::None;
+    let mut accept_key: Option<AcceptKey> = None;
+    let popup_active = ac.open && !ac.items.is_empty();
+
+    ctx.input_mut(|input| {
+        let mut keep = Vec::with_capacity(input.events.len());
+        let mut drop_next_space_text = false;
+        let mut drop_next_newline_text = false;
+
+        for ev in std::mem::take(&mut input.events) {
+            if drop_next_space_text {
+                if let Event::Text(ref t) = ev {
+                    if t == " " {
+                        drop_next_space_text = false;
+                        continue;
+                    }
+                }
+                drop_next_space_text = false;
+            }
+            if drop_next_newline_text {
+                if let Event::Text(ref t) = ev {
+                    if t == "\n" || t == "\r" {
+                        drop_next_newline_text = false;
+                        continue;
+                    }
+                }
+                drop_next_newline_text = false;
+            }
+
+            match &ev {
+                // Manual trigger: Ctrl+Space.
+                Event::Key {
+                    key: Key::Space,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } if (m.ctrl || m.mac_cmd) && !m.alt => {
+                    action = KeyAction::ManualTrigger;
+                    drop_next_space_text = true;
+                    continue;
+                }
+                // Popup navigation & acceptance.
+                Event::Key {
+                    key: Key::ArrowDown,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } if popup_active && !m.ctrl && !m.alt && !m.command => {
+                    ac.selected = (ac.selected + 1) % ac.items.len();
+                    ac.scroll_to_selected = true;
+                    action = KeyAction::Navigated;
+                    continue;
+                }
+                Event::Key {
+                    key: Key::ArrowUp,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } if popup_active && !m.ctrl && !m.alt && !m.command => {
+                    ac.selected = if ac.selected == 0 {
+                        ac.items.len() - 1
+                    } else {
+                        ac.selected - 1
+                    };
+                    ac.scroll_to_selected = true;
+                    action = KeyAction::Navigated;
+                    continue;
+                }
+                Event::Key {
+                    key: Key::PageDown,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } if popup_active && !m.ctrl && !m.alt && !m.command => {
+                    ac.selected = (ac.selected + 8).min(ac.items.len() - 1);
+                    ac.scroll_to_selected = true;
+                    action = KeyAction::Navigated;
+                    continue;
+                }
+                Event::Key {
+                    key: Key::PageUp,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } if popup_active && !m.ctrl && !m.alt && !m.command => {
+                    ac.selected = ac.selected.saturating_sub(8);
+                    ac.scroll_to_selected = true;
+                    action = KeyAction::Navigated;
+                    continue;
+                }
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } if popup_active => {
+                    action = KeyAction::Dismissed;
+                    continue;
+                }
+                Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } if popup_active && !m.ctrl && !m.alt && !m.shift && !m.command => {
+                    accept_key = Some(AcceptKey::Tab);
+                    continue;
+                }
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    modifiers: m,
+                    ..
+                } if popup_active && !m.ctrl && !m.alt && !m.shift && !m.command => {
+                    accept_key = Some(AcceptKey::Enter);
+                    drop_next_newline_text = true;
+                    continue;
+                }
+                _ => keep.push(ev),
+            }
+        }
+        input.events = keep;
+    });
+
+    if action == KeyAction::Dismissed {
+        ac.dismiss();
+        return KeyAction::Dismissed;
+    }
+
+    if let Some(key) = accept_key {
+        let idx = ac.selected;
+        if accept_index(ctx, editor_id, text, ac, idx, key, cfg, indent_unit, active_snippet) {
+            return KeyAction::Accepted;
+        }
+    }
+
+    action
+}
+
+/// Paints a muted inline ghost-text suffix right after the caret when the
+/// selected completion extends the typed prefix at the end of a line.
+pub fn paint_inline_ghost(
+    painter: &egui::Painter,
+    text: &str,
+    caret_rect: Rect,
+    ac: &State,
+    font: &FontId,
+    colors: &ThemeColors,
+) {
+    if !ac.open {
+        return;
+    }
+    let (Some(item), Some(span)) = (ac.selected_item(), &ac.span) else {
+        return;
+    };
+    if item.kind == ItemKind::Snippet {
+        return;
+    }
+    if span.prefix.is_empty() || span.cursor > text.len() {
+        return;
+    }
+    // Only draw inline ghost text when at end of line so we never overlap text.
+    let rest = &text[span.cursor..];
+    if !rest.is_empty() && !rest.starts_with('\n') && !rest.starts_with('\r') {
+        return;
+    }
+    let ins = &item.insert_text;
+    if ins.len() <= span.prefix.len() {
+        return;
+    }
+    if !ins.as_bytes()[..span.prefix.len()].eq_ignore_ascii_case(span.prefix.as_bytes()) {
+        return;
+    }
+    let suffix = &ins[span.prefix.len()..];
+    painter.text(
+        caret_rect.left_top(),
+        egui::Align2::LEFT_TOP,
+        suffix,
+        font.clone(),
+        colors.secondary_text.gamma_multiply(0.85),
+    );
+}
+
+/// Renders the floating autocomplete popup anchored at `caret_rect`.
+/// Returns `Some(clicked_index)` if the user clicked an item.
+pub fn show_popup(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    caret_rect: Option<Rect>,
+    ac: &mut State,
+    font: &FontId,
+    colors: &ThemeColors,
+) -> Option<usize> {
+    if !ac.open || ac.items.is_empty() {
+        ac.popup_rect = None;
+        return None;
+    }
+    if let Some(r) = caret_rect {
+        ac.anchor_rect = Some(r);
+    }
+    let anchor = ac.anchor_rect?;
+    let screen = ctx.content_rect();
+    let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+    let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
+    let avail_h = (visible_bottom - screen.top() - 8.0).max(POPUP_ROW_H + 6.0);
+    let max_rows_for_screen = ((avail_h - 6.0) / POPUP_ROW_H).floor().max(1.0) as usize;
+    let visible_rows = ac
+        .items
+        .len()
+        .min(POPUP_MAX_VISIBLE_ROWS)
+        .min(max_rows_for_screen);
+    let content_h = visible_rows as f32 * POPUP_ROW_H + 6.0;
+    let popup_w = POPUP_WIDTH.min((screen.width() - 16.0).max(160.0));
+
+    let mut pos = Pos2::new(anchor.left(), anchor.bottom() + 2.0);
+    if pos.y + content_h > visible_bottom {
+        if anchor.top() - content_h - 2.0 >= screen.top() + 4.0 {
+            pos.y = anchor.top() - content_h - 2.0;
+        } else {
+            // Tiny landscape viewport above mobile keyboard: keep entirely visible
+            // above the keyboard and nudge horizontally clear of the caret if possible.
+            pos.y = (visible_bottom - content_h).max(screen.top() + 4.0);
+            if anchor.right() + 12.0 + popup_w <= screen.right() - 4.0 {
+                pos.x = anchor.right() + 12.0;
+            }
+        }
+    }
+    pos.x = pos.x.clamp(screen.left() + 4.0, (screen.right() - popup_w - 4.0).max(screen.left() + 4.0));
+
+    let mut clicked: Option<usize> = None;
+    let popup_id = editor_id.with("autocomplete_popup");
+    let detail_font = FontId::proportional((font.size - 1.5).max(10.0));
+    let badge_font = FontId::monospace((font.size - 2.0).max(9.5));
+
+    let area_resp = egui::Area::new(popup_id)
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let frame = egui::Frame::NONE
+                .fill(colors.menu_bg)
+                .stroke(Stroke::new(1.0, theme::divider()))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(3, 3))
+                .shadow(egui::Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: Color32::from_black_alpha(110),
+                });
+            frame.show(ui, |ui| {
+                ui.set_width(popup_w - 6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(popup_id.with("scroll"))
+                    .max_height(visible_rows as f32 * POPUP_ROW_H)
+                    .auto_shrink([false, true])
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        let scroll_sel = ac.scroll_to_selected;
+                        ac.scroll_to_selected = false;
+
+                        for (idx, item) in ac.items.iter().enumerate() {
+                            let is_sel = idx == ac.selected;
+                            let (row_rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), POPUP_ROW_H),
+                                Sense::click(),
+                            );
+                            if is_sel && scroll_sel {
+                                ui.scroll_to_rect(row_rect, None);
+                            }
+                            let p = ui.painter();
+                            if is_sel {
+                                p.rect_filled(row_rect, 2.0, colors.selected_bg);
+                            } else if resp.hovered() {
+                                p.rect_filled(row_rect, 2.0, colors.selected_bg.gamma_multiply(0.35));
+                            }
+
+                            // Kind badge pill.
+                            let badge_rect = Rect::from_min_size(
+                                Pos2::new(row_rect.left() + 4.0, row_rect.center().y - 8.0),
+                                Vec2::new(22.0, 16.0),
+                            );
+                            let badge_color = colors.kind_color(item.kind);
+                            p.rect_filled(
+                                badge_rect,
+                                3.0,
+                                badge_color.gamma_multiply(if is_sel { 0.35 } else { 0.2 }),
+                            );
+                            p.text(
+                                badge_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                item.kind.badge(),
+                                badge_font.clone(),
+                                badge_color,
+                            );
+
+                            // Primary label.
+                            let text_color = if is_sel {
+                                colors.selected_text
+                            } else if item.deprecated {
+                                colors.secondary_text
+                            } else {
+                                colors.primary_text
+                            };
+                            let label_x = badge_rect.right() + 6.0;
+                            p.text(
+                                Pos2::new(label_x, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &item.label,
+                                font.clone(),
+                                text_color,
+                            );
+
+                            // Secondary detail (right-aligned).
+                            if !item.detail.is_empty() {
+                                let detail_color = if is_sel {
+                                    colors.selected_text.gamma_multiply(0.75)
+                                } else {
+                                    colors.secondary_text
+                                };
+                                p.text(
+                                    Pos2::new(row_rect.right() - 6.0, row_rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    &item.detail,
+                                    detail_font.clone(),
+                                    detail_color,
+                                );
+                            }
+
+                            if resp.clicked() {
+                                clicked = Some(idx);
+                            }
+                        }
+                    });
+            });
+        });
+
+    ac.popup_rect = Some(area_resp.response.rect);
+    clicked
+}
+
+// ------------------------------------------------------------------ static catalogs
+
+const LUAU_KEYWORDS: &[&str] = &[
+    "and", "break", "continue", "do", "else", "elseif", "end", "export", "false", "for",
+    "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
+    "type", "until", "while",
+];
+
+const LUAU_PRIMITIVE_TYPES: &[&str] = &[
+    "number", "string", "boolean", "nil", "any", "unknown", "never", "thread", "buffer", "table",
+];
+
+const LUAU_GLOBALS: &[(&str, ItemKind, &str)] = &[
+    // Core Roblox globals
+    ("game", ItemKind::Global, "DataModel"),
+    ("workspace", ItemKind::Global, "Workspace"),
+    ("Workspace", ItemKind::Global, "Workspace"),
+    ("script", ItemKind::Global, "LuaSourceContainer"),
+    ("Enum", ItemKind::Enum, "Enums"),
+    // Standard libraries
+    ("task", ItemKind::Global, "library"),
+    ("math", ItemKind::Global, "library"),
+    ("string", ItemKind::Global, "library"),
+    ("table", ItemKind::Global, "library"),
+    ("buffer", ItemKind::Global, "library"),
+    ("bit32", ItemKind::Global, "library"),
+    ("utf8", ItemKind::Global, "library"),
+    ("os", ItemKind::Global, "library"),
+    ("debug", ItemKind::Global, "library"),
+    ("coroutine", ItemKind::Global, "library"),
+    // Roblox datatypes / constructors
+    ("Instance", ItemKind::Class, "constructor"),
+    ("Vector3", ItemKind::Class, "Datatype"),
+    ("Vector2", ItemKind::Class, "Datatype"),
+    ("CFrame", ItemKind::Class, "Datatype"),
+    ("Color3", ItemKind::Class, "Datatype"),
+    ("UDim", ItemKind::Class, "Datatype"),
+    ("UDim2", ItemKind::Class, "Datatype"),
+    ("BrickColor", ItemKind::Class, "Datatype"),
+    ("TweenInfo", ItemKind::Class, "Datatype"),
+    ("NumberSequence", ItemKind::Class, "Datatype"),
+    ("ColorSequence", ItemKind::Class, "Datatype"),
+    ("NumberRange", ItemKind::Class, "Datatype"),
+    ("Ray", ItemKind::Class, "Datatype"),
+    ("Rect", ItemKind::Class, "Datatype"),
+    ("RaycastParams", ItemKind::Class, "Datatype"),
+    ("OverlapParams", ItemKind::Class, "Datatype"),
+    ("Random", ItemKind::Class, "Datatype"),
+    ("DateTime", ItemKind::Class, "Datatype"),
+    ("Font", ItemKind::Class, "Datatype"),
+    ("Region3", ItemKind::Class, "Datatype"),
+    ("PhysicalProperties", ItemKind::Class, "Datatype"),
+    ("Axes", ItemKind::Class, "Datatype"),
+    ("Faces", ItemKind::Class, "Datatype"),
+    ("PathWaypoint", ItemKind::Class, "Datatype"),
+    ("NumberSequenceKeypoint", ItemKind::Class, "Datatype"),
+    ("ColorSequenceKeypoint", ItemKind::Class, "Datatype"),
+    // Built-in functions
+    ("print", ItemKind::Function, "global function"),
+    ("warn", ItemKind::Function, "global function"),
+    ("error", ItemKind::Function, "global function"),
+    ("typeof", ItemKind::Function, "global function"),
+    ("pcall", ItemKind::Function, "global function"),
+    ("xpcall", ItemKind::Function, "global function"),
+    ("pairs", ItemKind::Function, "global function"),
+    ("ipairs", ItemKind::Function, "global function"),
+    ("next", ItemKind::Function, "global function"),
+    ("select", ItemKind::Function, "global function"),
+    ("tonumber", ItemKind::Function, "global function"),
+    ("tostring", ItemKind::Function, "global function"),
+    ("require", ItemKind::Function, "global function"),
+    ("setmetatable", ItemKind::Function, "global function"),
+    ("getmetatable", ItemKind::Function, "global function"),
+    ("assert", ItemKind::Function, "global function"),
+    ("rawget", ItemKind::Function, "global function"),
+    ("rawset", ItemKind::Function, "global function"),
+    ("rawequal", ItemKind::Function, "global function"),
+    ("rawlen", ItemKind::Function, "global function"),
+    ("unpack", ItemKind::Function, "global function"),
+    ("tick", ItemKind::Function, "global function"),
+    ("time", ItemKind::Function, "global function"),
+    ("wait", ItemKind::Function, "global function"),
+    ("spawn", ItemKind::Function, "global function"),
+    ("delay", ItemKind::Function, "global function"),
+    ("settings", ItemKind::Function, "global function"),
+    ("UserSettings", ItemKind::Function, "global function"),
+    // Misc globals
+    ("self", ItemKind::Local, "self"),
+    ("shared", ItemKind::Global, "table"),
+    ("_G", ItemKind::Global, "table"),
+    ("_VERSION", ItemKind::Global, "string"),
+];
+
+const KNOWN_DATATYPES: &[&str] = &[
+    "Vector3",
+    "Vector2",
+    "CFrame",
+    "Color3",
+    "UDim",
+    "UDim2",
+    "BrickColor",
+    "TweenInfo",
+    "NumberSequence",
+    "ColorSequence",
+    "NumberRange",
+    "Ray",
+    "Rect",
+    "RaycastParams",
+    "RaycastResult",
+    "OverlapParams",
+    "Random",
+    "DateTime",
+    "Font",
+    "Region3",
+    "PhysicalProperties",
+    "Axes",
+    "Faces",
+    "PathWaypoint",
+    "NumberSequenceKeypoint",
+    "ColorSequenceKeypoint",
+    "RBXScriptConnection",
+];
+
+fn is_known_datatype(name: &str) -> bool {
+    KNOWN_DATATYPES.contains(&name)
+}
+
+fn is_library_name(name: &str) -> bool {
+    matches!(
+        name,
+        "math"
+            | "string"
+            | "table"
+            | "task"
+            | "buffer"
+            | "bit32"
+            | "utf8"
+            | "os"
+            | "debug"
+            | "coroutine"
+            | "Instance"
+    ) || is_known_datatype(name)
+}
+
+fn known_property_datatype(class: &str, prop: &str) -> Option<&'static str> {
+    match prop {
+        "Position" | "Orientation" | "Rotation" | "Velocity" | "RotVelocity"
+        | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "AssemblyCenterOfMass"
+        | "WorldPosition" | "WorldAxis" | "WorldSecondaryAxis" | "LookVector"
+        | "RightVector" | "UpVector" | "LinearVelocity" | "AngularVelocity" | "Force"
+        | "Gravity" => Some("Vector3"),
+        "Size" => {
+            if matches!(
+                class,
+                "GuiObject" | "Frame" | "TextLabel" | "TextButton" | "TextBox"
+                    | "ImageLabel" | "ImageButton" | "ScrollingFrame" | "ViewportFrame"
+                    | "CanvasGroup"
+            ) {
+                Some("UDim2")
+            } else {
+                Some("Vector3")
+            }
+        }
+        "CFrame" | "WorldCFrame" | "CoordinateFrame" | "PivotOffset" | "Focus" | "Origin" => {
+            Some("CFrame")
+        }
+        "Color" | "Color3" | "BackgroundColor3" | "BorderColor3" | "TextColor3"
+        | "TextStrokeColor3" | "ImageColor3" | "PlaceholderColor3" | "Ambient"
+        | "OutdoorAmbient" | "ColorShift_Bottom" | "ColorShift_Top" | "FogColor"
+        | "FillColor" | "OutlineColor" => Some("Color3"),
+        "BrickColor" | "TeamColor" => Some("BrickColor"),
+        "AnchorPoint" | "AbsolutePosition" | "AbsoluteSize" | "CanvasPosition"
+        | "AbsoluteCanvasSize" | "AbsoluteWindowSize" | "ViewportSize" => Some("Vector2"),
+        "CanvasSize" => Some("UDim2"),
+        "FontFace" => Some("Font"),
+        _ => None,
+    }
+}
+
+const SIGNAL_METHODS: &[(&str, &str)] = &[
+    ("Connect", "Method · RBXScriptSignal"),
+    ("Once", "Method · RBXScriptSignal"),
+    ("Wait", "Method · RBXScriptSignal"),
+    ("ConnectParallel", "Method · RBXScriptSignal"),
+];
+
+fn library_members(lib: &str) -> &'static [(&'static str, ItemKind, &'static str)] {
+    match lib {
+        "math" => &[
+            ("abs", ItemKind::Function, "math.abs(x)"),
+            ("acos", ItemKind::Function, "math.acos(x)"),
+            ("asin", ItemKind::Function, "math.asin(x)"),
+            ("atan", ItemKind::Function, "math.atan(x)"),
+            ("atan2", ItemKind::Function, "math.atan2(y, x)"),
+            ("ceil", ItemKind::Function, "math.ceil(x)"),
+            ("clamp", ItemKind::Function, "math.clamp(x, min, max)"),
+            ("cos", ItemKind::Function, "math.cos(x)"),
+            ("cosh", ItemKind::Function, "math.cosh(x)"),
+            ("deg", ItemKind::Function, "math.deg(x)"),
+            ("exp", ItemKind::Function, "math.exp(x)"),
+            ("floor", ItemKind::Function, "math.floor(x)"),
+            ("fmod", ItemKind::Function, "math.fmod(x, y)"),
+            ("frexp", ItemKind::Function, "math.frexp(x)"),
+            ("huge", ItemKind::Field, "number"),
+            ("ldexp", ItemKind::Function, "math.ldexp(m, e)"),
+            ("lerp", ItemKind::Function, "math.lerp(a, b, t)"),
+            ("log", ItemKind::Function, "math.log(x, base?)"),
+            ("log10", ItemKind::Function, "math.log10(x)"),
+            ("map", ItemKind::Function, "math.map(x, inMin, inMax, outMin, outMax)"),
+            ("max", ItemKind::Function, "math.max(...)"),
+            ("min", ItemKind::Function, "math.min(...)"),
+            ("modf", ItemKind::Function, "math.modf(x)"),
+            ("noise", ItemKind::Function, "math.noise(x, y?, z?)"),
+            ("pi", ItemKind::Field, "number"),
+            ("pow", ItemKind::Function, "math.pow(x, y)"),
+            ("rad", ItemKind::Function, "math.rad(x)"),
+            ("random", ItemKind::Function, "math.random(m?, n?)"),
+            ("randomseed", ItemKind::Function, "math.randomseed(x)"),
+            ("round", ItemKind::Function, "math.round(x)"),
+            ("sign", ItemKind::Function, "math.sign(x)"),
+            ("sin", ItemKind::Function, "math.sin(x)"),
+            ("sinh", ItemKind::Function, "math.sinh(x)"),
+            ("sqrt", ItemKind::Function, "math.sqrt(x)"),
+            ("tan", ItemKind::Function, "math.tan(x)"),
+            ("tanh", ItemKind::Function, "math.tanh(x)"),
+        ],
+        "string" => &[
+            ("byte", ItemKind::Function, "string.byte(s, i?, j?)"),
+            ("char", ItemKind::Function, "string.char(...)"),
+            ("find", ItemKind::Function, "string.find(s, pattern, init?, plain?)"),
+            ("format", ItemKind::Function, "string.format(fmt, ...)"),
+            ("gmatch", ItemKind::Function, "string.gmatch(s, pattern)"),
+            ("gsub", ItemKind::Function, "string.gsub(s, pattern, repl, n?)"),
+            ("len", ItemKind::Function, "string.len(s)"),
+            ("lower", ItemKind::Function, "string.lower(s)"),
+            ("match", ItemKind::Function, "string.match(s, pattern, init?)"),
+            ("pack", ItemKind::Function, "string.pack(fmt, ...)"),
+            ("packsize", ItemKind::Function, "string.packsize(fmt)"),
+            ("rep", ItemKind::Function, "string.rep(s, n)"),
+            ("reverse", ItemKind::Function, "string.reverse(s)"),
+            ("split", ItemKind::Function, "string.split(s, sep?)"),
+            ("sub", ItemKind::Function, "string.sub(s, i, j?)"),
+            ("unpack", ItemKind::Function, "string.unpack(fmt, s, pos?)"),
+            ("upper", ItemKind::Function, "string.upper(s)"),
+        ],
+        "table" => &[
+            ("clear", ItemKind::Function, "table.clear(t)"),
+            ("clone", ItemKind::Function, "table.clone(t)"),
+            ("concat", ItemKind::Function, "table.concat(t, sep?, i?, j?)"),
+            ("create", ItemKind::Function, "table.create(count, value?)"),
+            ("find", ItemKind::Function, "table.find(t, value, init?)"),
+            ("freeze", ItemKind::Function, "table.freeze(t)"),
+            ("insert", ItemKind::Function, "table.insert(t, pos?, value)"),
+            ("isfrozen", ItemKind::Function, "table.isfrozen(t)"),
+            ("maxn", ItemKind::Function, "table.maxn(t)"),
+            ("move", ItemKind::Function, "table.move(src, a, b, t, dst?)"),
+            ("pack", ItemKind::Function, "table.pack(...)"),
+            ("remove", ItemKind::Function, "table.remove(t, pos?)"),
+            ("sort", ItemKind::Function, "table.sort(t, comp?)"),
+            ("unpack", ItemKind::Function, "table.unpack(t, i?, j?)"),
+        ],
+        "task" => &[
+            ("cancel", ItemKind::Function, "task.cancel(thread)"),
+            ("defer", ItemKind::Function, "task.defer(f, ...)"),
+            ("delay", ItemKind::Function, "task.delay(duration, f, ...)"),
+            ("desynchronize", ItemKind::Function, "task.desynchronize()"),
+            ("spawn", ItemKind::Function, "task.spawn(f, ...)"),
+            ("synchronize", ItemKind::Function, "task.synchronize()"),
+            ("wait", ItemKind::Function, "task.wait(duration?)"),
+        ],
+        "buffer" => &[
+            ("copy", ItemKind::Function, "buffer.copy(dst, dstOff, src, srcOff?, count?)"),
+            ("create", ItemKind::Function, "buffer.create(size)"),
+            ("fill", ItemKind::Function, "buffer.fill(b, offset, value, count?)"),
+            ("fromstring", ItemKind::Function, "buffer.fromstring(s)"),
+            ("len", ItemKind::Function, "buffer.len(b)"),
+            ("readf32", ItemKind::Function, "buffer.readf32(b, offset)"),
+            ("readf64", ItemKind::Function, "buffer.readf64(b, offset)"),
+            ("readi8", ItemKind::Function, "buffer.readi8(b, offset)"),
+            ("readi16", ItemKind::Function, "buffer.readi16(b, offset)"),
+            ("readi32", ItemKind::Function, "buffer.readi32(b, offset)"),
+            ("readstring", ItemKind::Function, "buffer.readstring(b, offset, count)"),
+            ("readu8", ItemKind::Function, "buffer.readu8(b, offset)"),
+            ("readu16", ItemKind::Function, "buffer.readu16(b, offset)"),
+            ("readu32", ItemKind::Function, "buffer.readu32(b, offset)"),
+            ("tostring", ItemKind::Function, "buffer.tostring(b)"),
+            ("writef32", ItemKind::Function, "buffer.writef32(b, offset, v)"),
+            ("writef64", ItemKind::Function, "buffer.writef64(b, offset, v)"),
+            ("writei8", ItemKind::Function, "buffer.writei8(b, offset, v)"),
+            ("writei16", ItemKind::Function, "buffer.writei16(b, offset, v)"),
+            ("writei32", ItemKind::Function, "buffer.writei32(b, offset, v)"),
+            ("writestring", ItemKind::Function, "buffer.writestring(b, offset, s, count?)"),
+            ("writeu8", ItemKind::Function, "buffer.writeu8(b, offset, v)"),
+            ("writeu16", ItemKind::Function, "buffer.writeu16(b, offset, v)"),
+            ("writeu32", ItemKind::Function, "buffer.writeu32(b, offset, v)"),
+        ],
+        "bit32" => &[
+            ("arshift", ItemKind::Function, "bit32.arshift(x, disp)"),
+            ("band", ItemKind::Function, "bit32.band(...)"),
+            ("bnot", ItemKind::Function, "bit32.bnot(x)"),
+            ("bor", ItemKind::Function, "bit32.bor(...)"),
+            ("btest", ItemKind::Function, "bit32.btest(...)"),
+            ("bxor", ItemKind::Function, "bit32.bxor(...)"),
+            ("byteswap", ItemKind::Function, "bit32.byteswap(n)"),
+            ("countlz", ItemKind::Function, "bit32.countlz(n)"),
+            ("countrz", ItemKind::Function, "bit32.countrz(n)"),
+            ("extract", ItemKind::Function, "bit32.extract(n, field, width?)"),
+            ("lrotate", ItemKind::Function, "bit32.lrotate(x, disp)"),
+            ("lshift", ItemKind::Function, "bit32.lshift(x, disp)"),
+            ("replace", ItemKind::Function, "bit32.replace(n, v, field, width?)"),
+            ("rrotate", ItemKind::Function, "bit32.rrotate(x, disp)"),
+            ("rshift", ItemKind::Function, "bit32.rshift(x, disp)"),
+        ],
+        "utf8" => &[
+            ("char", ItemKind::Function, "utf8.char(...)"),
+            ("charpattern", ItemKind::Field, "string"),
+            ("codepoint", ItemKind::Function, "utf8.codepoint(s, i?, j?)"),
+            ("codes", ItemKind::Function, "utf8.codes(s)"),
+            ("graphemes", ItemKind::Function, "utf8.graphemes(s, i?, j?)"),
+            ("len", ItemKind::Function, "utf8.len(s, i?, j?)"),
+            ("nfcnormalize", ItemKind::Function, "utf8.nfcnormalize(s)"),
+            ("nfdnormalize", ItemKind::Function, "utf8.nfdnormalize(s)"),
+            ("offset", ItemKind::Function, "utf8.offset(s, n, i?)"),
+        ],
+        "os" => &[
+            ("clock", ItemKind::Function, "os.clock()"),
+            ("date", ItemKind::Function, "os.date(format?, time?)"),
+            ("difftime", ItemKind::Function, "os.difftime(t2, t1)"),
+            ("time", ItemKind::Function, "os.time(table?)"),
+        ],
+        "debug" => &[
+            ("dumpheap", ItemKind::Function, "debug.dumpheap()"),
+            ("getmemorycategory", ItemKind::Function, "debug.getmemorycategory()"),
+            ("info", ItemKind::Function, "debug.info(levelOrFn, what)"),
+            ("profilebegin", ItemKind::Function, "debug.profilebegin(label)"),
+            ("profileend", ItemKind::Function, "debug.profileend()"),
+            ("resetmemorycategory", ItemKind::Function, "debug.resetmemorycategory()"),
+            ("setmemorycategory", ItemKind::Function, "debug.setmemorycategory(tag)"),
+            ("traceback", ItemKind::Function, "debug.traceback(message?, level?)"),
+        ],
+        "coroutine" => &[
+            ("close", ItemKind::Function, "coroutine.close(co)"),
+            ("create", ItemKind::Function, "coroutine.create(f)"),
+            ("isyieldable", ItemKind::Function, "coroutine.isyieldable()"),
+            ("resume", ItemKind::Function, "coroutine.resume(co, ...)"),
+            ("running", ItemKind::Function, "coroutine.running()"),
+            ("status", ItemKind::Function, "coroutine.status(co)"),
+            ("wrap", ItemKind::Function, "coroutine.wrap(f)"),
+            ("yield", ItemKind::Function, "coroutine.yield(...)"),
+        ],
+        "Instance" => &[
+            ("new", ItemKind::Function, "Instance.new(className, parent?)"),
+            ("fromExisting", ItemKind::Function, "Instance.fromExisting(instance)"),
+        ],
+        "Vector3" => &[
+            ("new", ItemKind::Function, "Vector3.new(x?, y?, z?)"),
+            ("FromNormalId", ItemKind::Function, "Vector3.FromNormalId(normalId)"),
+            ("FromAxis", ItemKind::Function, "Vector3.FromAxis(axis)"),
+            ("zero", ItemKind::Property, "Vector3"),
+            ("one", ItemKind::Property, "Vector3"),
+            ("xAxis", ItemKind::Property, "Vector3"),
+            ("yAxis", ItemKind::Property, "Vector3"),
+            ("zAxis", ItemKind::Property, "Vector3"),
+        ],
+        "Vector2" => &[
+            ("new", ItemKind::Function, "Vector2.new(x?, y?)"),
+            ("zero", ItemKind::Property, "Vector2"),
+            ("one", ItemKind::Property, "Vector2"),
+            ("xAxis", ItemKind::Property, "Vector2"),
+            ("yAxis", ItemKind::Property, "Vector2"),
+        ],
+        "CFrame" => &[
+            ("new", ItemKind::Function, "CFrame.new(...)"),
+            ("Angles", ItemKind::Function, "CFrame.Angles(rx, ry, rz)"),
+            ("fromEulerAngles", ItemKind::Function, "CFrame.fromEulerAngles(rx, ry, rz, order?)"),
+            ("fromEulerAnglesXYZ", ItemKind::Function, "CFrame.fromEulerAnglesXYZ(rx, ry, rz)"),
+            ("fromEulerAnglesYXZ", ItemKind::Function, "CFrame.fromEulerAnglesYXZ(rx, ry, rz)"),
+            ("fromAxisAngle", ItemKind::Function, "CFrame.fromAxisAngle(v, r)"),
+            ("fromMatrix", ItemKind::Function, "CFrame.fromMatrix(pos, vx, vy, vz?)"),
+            ("fromOrientation", ItemKind::Function, "CFrame.fromOrientation(rx, ry, rz)"),
+            ("lookAt", ItemKind::Function, "CFrame.lookAt(at, lookAt, up?)"),
+            ("lookAlong", ItemKind::Function, "CFrame.lookAlong(at, direction, up?)"),
+            ("identity", ItemKind::Property, "CFrame"),
+        ],
+        "Color3" => &[
+            ("new", ItemKind::Function, "Color3.new(r?, g?, b?)"),
+            ("fromRGB", ItemKind::Function, "Color3.fromRGB(r?, g?, b?)"),
+            ("fromHSV", ItemKind::Function, "Color3.fromHSV(h, s, v)"),
+            ("fromHex", ItemKind::Function, "Color3.fromHex(hex)"),
+            ("toHSV", ItemKind::Function, "Color3.toHSV(color)"),
+        ],
+        "UDim" => &[("new", ItemKind::Function, "UDim.new(scale?, offset?)")],
+        "UDim2" => &[
+            ("new", ItemKind::Function, "UDim2.new(xS, xO, yS, yO)"),
+            ("fromScale", ItemKind::Function, "UDim2.fromScale(x, y)"),
+            ("fromOffset", ItemKind::Function, "UDim2.fromOffset(x, y)"),
+        ],
+        "BrickColor" => &[
+            ("new", ItemKind::Function, "BrickColor.new(val)"),
+            ("palette", ItemKind::Function, "BrickColor.palette(n)"),
+            ("random", ItemKind::Function, "BrickColor.random()"),
+            ("White", ItemKind::Function, "BrickColor.White()"),
+            ("Gray", ItemKind::Function, "BrickColor.Gray()"),
+            ("DarkGray", ItemKind::Function, "BrickColor.DarkGray()"),
+            ("Black", ItemKind::Function, "BrickColor.Black()"),
+            ("Red", ItemKind::Function, "BrickColor.Red()"),
+            ("Yellow", ItemKind::Function, "BrickColor.Yellow()"),
+            ("Green", ItemKind::Function, "BrickColor.Green()"),
+            ("Blue", ItemKind::Function, "BrickColor.Blue()"),
+        ],
+        "TweenInfo" => &[(
+            "new",
+            ItemKind::Function,
+            "TweenInfo.new(time?, style?, dir?, repeat?, reverses?, delay?)",
+        )],
+        "NumberSequence" => &[("new", ItemKind::Function, "NumberSequence.new(n)")],
+        "ColorSequence" => &[("new", ItemKind::Function, "ColorSequence.new(c)")],
+        "NumberRange" => &[("new", ItemKind::Function, "NumberRange.new(min, max?)")],
+        "Ray" => &[("new", ItemKind::Function, "Ray.new(origin, direction)")],
+        "Rect" => &[("new", ItemKind::Function, "Rect.new(min, max)")],
+        "RaycastParams" => &[("new", ItemKind::Function, "RaycastParams.new()")],
+        "OverlapParams" => &[("new", ItemKind::Function, "OverlapParams.new()")],
+        "Random" => &[("new", ItemKind::Function, "Random.new(seed?)")],
+        "DateTime" => &[
+            ("now", ItemKind::Function, "DateTime.now()"),
+            ("fromUnixTimestamp", ItemKind::Function, "DateTime.fromUnixTimestamp(sec)"),
+            ("fromUnixTimestampMillis", ItemKind::Function, "DateTime.fromUnixTimestampMillis(ms)"),
+            ("fromUniversalTime", ItemKind::Function, "DateTime.fromUniversalTime(...)"),
+            ("fromLocalTime", ItemKind::Function, "DateTime.fromLocalTime(...)"),
+            ("fromIsoDate", ItemKind::Function, "DateTime.fromIsoDate(iso)"),
+        ],
+        "Font" => &[
+            ("new", ItemKind::Function, "Font.new(family, weight?, style?)"),
+            ("fromName", ItemKind::Function, "Font.fromName(name, weight?, style?)"),
+            ("fromId", ItemKind::Function, "Font.fromId(id, weight?, style?)"),
+            ("fromEnum", ItemKind::Function, "Font.fromEnum(fontEnum)"),
+        ],
+        "Region3" => &[("new", ItemKind::Function, "Region3.new(min, max)")],
+        "PhysicalProperties" => &[("new", ItemKind::Function, "PhysicalProperties.new(...) ")],
+        "Axes" => &[("new", ItemKind::Function, "Axes.new(...)")],
+        "Faces" => &[("new", ItemKind::Function, "Faces.new(...)")],
+        "PathWaypoint" => &[("new", ItemKind::Function, "PathWaypoint.new(pos, action, label?)")],
+        "NumberSequenceKeypoint" => {
+            &[("new", ItemKind::Function, "NumberSequenceKeypoint.new(time, value, envelope?)")]
+        }
+        "ColorSequenceKeypoint" => {
+            &[("new", ItemKind::Function, "ColorSequenceKeypoint.new(time, color)")]
+        }
+        _ => &[],
+    }
+}
+
+fn datatype_properties(dt: &str) -> &'static [(&'static str, &'static str)] {
+    match dt {
+        "Vector3" => &[
+            ("X", "Property · Vector3"),
+            ("Y", "Property · Vector3"),
+            ("Z", "Property · Vector3"),
+            ("Magnitude", "Property · Vector3"),
+            ("Unit", "Property · Vector3"),
+        ],
+        "Vector2" => &[
+            ("X", "Property · Vector2"),
+            ("Y", "Property · Vector2"),
+            ("Magnitude", "Property · Vector2"),
+            ("Unit", "Property · Vector2"),
+        ],
+        "CFrame" => &[
+            ("Position", "Property · CFrame"),
+            ("Rotation", "Property · CFrame"),
+            ("LookVector", "Property · CFrame"),
+            ("RightVector", "Property · CFrame"),
+            ("UpVector", "Property · CFrame"),
+            ("XVector", "Property · CFrame"),
+            ("YVector", "Property · CFrame"),
+            ("ZVector", "Property · CFrame"),
+            ("X", "Property · CFrame"),
+            ("Y", "Property · CFrame"),
+            ("Z", "Property · CFrame"),
+        ],
+        "Color3" => &[
+            ("R", "Property · Color3"),
+            ("G", "Property · Color3"),
+            ("B", "Property · Color3"),
+        ],
+        "UDim" => &[("Scale", "Property · UDim"), ("Offset", "Property · UDim")],
+        "UDim2" => &[
+            ("X", "Property · UDim2"),
+            ("Y", "Property · UDim2"),
+            ("Width", "Property · UDim2"),
+            ("Height", "Property · UDim2"),
+        ],
+        "BrickColor" => &[
+            ("Name", "Property · BrickColor"),
+            ("Number", "Property · BrickColor"),
+            ("Color", "Property · BrickColor"),
+            ("r", "Property · BrickColor"),
+            ("g", "Property · BrickColor"),
+            ("b", "Property · BrickColor"),
+        ],
+        "TweenInfo" => &[
+            ("Time", "Property · TweenInfo"),
+            ("EasingStyle", "Property · TweenInfo"),
+            ("EasingDirection", "Property · TweenInfo"),
+            ("RepeatCount", "Property · TweenInfo"),
+            ("Reverses", "Property · TweenInfo"),
+            ("DelayTime", "Property · TweenInfo"),
+        ],
+        "NumberRange" => &[("Min", "Property · NumberRange"), ("Max", "Property · NumberRange")],
+        "NumberSequence" => &[("Keypoints", "Property · NumberSequence")],
+        "ColorSequence" => &[("Keypoints", "Property · ColorSequence")],
+        "Ray" => &[
+            ("Origin", "Property · Ray"),
+            ("Direction", "Property · Ray"),
+            ("Unit", "Property · Ray"),
+        ],
+        "Rect" => &[
+            ("Min", "Property · Rect"),
+            ("Max", "Property · Rect"),
+            ("Width", "Property · Rect"),
+            ("Height", "Property · Rect"),
+        ],
+        "RaycastParams" => &[
+            ("FilterDescendantsInstances", "Property · RaycastParams"),
+            ("FilterType", "Property · RaycastParams"),
+            ("IgnoreWater", "Property · RaycastParams"),
+            ("CollisionGroup", "Property · RaycastParams"),
+            ("RespectCanCollide", "Property · RaycastParams"),
+            ("BruteForceAllSlow", "Property · RaycastParams"),
+        ],
+        "OverlapParams" => &[
+            ("FilterDescendantsInstances", "Property · OverlapParams"),
+            ("FilterType", "Property · OverlapParams"),
+            ("MaxParts", "Property · OverlapParams"),
+            ("CollisionGroup", "Property · OverlapParams"),
+            ("RespectCanCollide", "Property · OverlapParams"),
+            ("BruteForceAllSlow", "Property · OverlapParams"),
+        ],
+        "RaycastResult" => &[
+            ("Instance", "Property · RaycastResult"),
+            ("Position", "Property · RaycastResult"),
+            ("Distance", "Property · RaycastResult"),
+            ("Material", "Property · RaycastResult"),
+            ("Normal", "Property · RaycastResult"),
+        ],
+        "DateTime" => &[
+            ("UnixTimestamp", "Property · DateTime"),
+            ("UnixTimestampMillis", "Property · DateTime"),
+        ],
+        "Font" => &[
+            ("Family", "Property · Font"),
+            ("Weight", "Property · Font"),
+            ("Style", "Property · Font"),
+            ("Bold", "Property · Font"),
+        ],
+        "RBXScriptConnection" => &[("Connected", "Property · RBXScriptConnection")],
+        _ => &[],
+    }
+}
+
+fn datatype_methods(dt: &str) -> &'static [(&'static str, &'static str)] {
+    match dt {
+        "Vector3" => &[
+            ("Dot", "Method · Vector3"),
+            ("Cross", "Method · Vector3"),
+            ("Lerp", "Method · Vector3"),
+            ("Abs", "Method · Vector3"),
+            ("Ceil", "Method · Vector3"),
+            ("Floor", "Method · Vector3"),
+            ("Sign", "Method · Vector3"),
+            ("Max", "Method · Vector3"),
+            ("Min", "Method · Vector3"),
+            ("FuzzyEq", "Method · Vector3"),
+            ("Angle", "Method · Vector3"),
+        ],
+        "Vector2" => &[
+            ("Dot", "Method · Vector2"),
+            ("Cross", "Method · Vector2"),
+            ("Lerp", "Method · Vector2"),
+            ("Abs", "Method · Vector2"),
+            ("Ceil", "Method · Vector2"),
+            ("Floor", "Method · Vector2"),
+            ("Sign", "Method · Vector2"),
+            ("Max", "Method · Vector2"),
+            ("Min", "Method · Vector2"),
+            ("FuzzyEq", "Method · Vector2"),
+            ("Angle", "Method · Vector2"),
+        ],
+        "CFrame" => &[
+            ("Inverse", "Method · CFrame"),
+            ("Lerp", "Method · CFrame"),
+            ("Orthonormalize", "Method · CFrame"),
+            ("ToWorldSpace", "Method · CFrame"),
+            ("ToObjectSpace", "Method · CFrame"),
+            ("PointToWorldSpace", "Method · CFrame"),
+            ("PointToObjectSpace", "Method · CFrame"),
+            ("VectorToWorldSpace", "Method · CFrame"),
+            ("VectorToObjectSpace", "Method · CFrame"),
+            ("GetComponents", "Method · CFrame"),
+            ("ToEulerAnglesXYZ", "Method · CFrame"),
+            ("ToEulerAnglesYXZ", "Method · CFrame"),
+            ("ToOrientation", "Method · CFrame"),
+            ("ToAxisAngle", "Method · CFrame"),
+            ("FuzzyEq", "Method · CFrame"),
+        ],
+        "Color3" => &[
+            ("Lerp", "Method · Color3"),
+            ("ToHSV", "Method · Color3"),
+            ("ToHex", "Method · Color3"),
+        ],
+        "UDim2" => &[("Lerp", "Method · UDim2")],
+        "Ray" => &[
+            ("ClosestPoint", "Method · Ray"),
+            ("Distance", "Method · Ray"),
+        ],
+        "RaycastParams" => &[("AddToFilter", "Method · RaycastParams")],
+        "OverlapParams" => &[("AddToFilter", "Method · OverlapParams")],
+        "Random" => &[
+            ("NextNumber", "Method · Random"),
+            ("NextInteger", "Method · Random"),
+            ("NextUnitVector", "Method · Random"),
+            ("Shuffle", "Method · Random"),
+            ("Clone", "Method · Random"),
+        ],
+        "DateTime" => &[
+            ("ToUniversalTime", "Method · DateTime"),
+            ("ToLocalTime", "Method · DateTime"),
+            ("ToIsoDate", "Method · DateTime"),
+            ("FormatUniversalTime", "Method · DateTime"),
+            ("FormatLocalTime", "Method · DateTime"),
+        ],
+        "RBXScriptConnection" => &[("Disconnect", "Method · RBXScriptConnection")],
+        "string" => &[
+            ("byte", "Method · string"),
+            ("find", "Method · string"),
+            ("format", "Method · string"),
+            ("gmatch", "Method · string"),
+            ("gsub", "Method · string"),
+            ("len", "Method · string"),
+            ("lower", "Method · string"),
+            ("match", "Method · string"),
+            ("rep", "Method · string"),
+            ("reverse", "Method · string"),
+            ("split", "Method · string"),
+            ("sub", "Method · string"),
+            ("upper", "Method · string"),
+        ],
+        _ => &[],
+    }
+}
+
+fn gather_fallback_instance_members(op: AccessOp, out: &mut Vec<Item>) {
+    match op {
+        AccessOp::Dot => {
+            for &p in &["Name", "Parent", "ClassName", "Archivable"] {
+                out.push(Item::new(p, ItemKind::Property, "Property · Instance"));
+            }
+            for &e in &["Changed", "ChildAdded", "ChildRemoved", "Destroying", "AncestryChanged"] {
+                out.push(Item::new(e, ItemKind::Event, "Event · Instance"));
+            }
+        }
+        AccessOp::Colon => {
+            for &m in &[
+                "FindFirstChild",
+                "FindFirstChildOfClass",
+                "FindFirstChildWhichIsA",
+                "WaitForChild",
+                "GetChildren",
+                "GetDescendants",
+                "Clone",
+                "Destroy",
+                "IsA",
+                "IsDescendantOf",
+                "GetAttribute",
+                "SetAttribute",
+                "GetPropertyChangedSignal",
+            ] {
+                out.push(Item::new(m, ItemKind::Method, "Method · Instance"));
+            }
+        }
+    }
+}
+
+const COMMON_SERVICES: &[&str] = &[
+    "Workspace",
+    "Players",
+    "ReplicatedStorage",
+    "ServerScriptService",
+    "ServerStorage",
+    "StarterGui",
+    "StarterPack",
+    "StarterPlayer",
+    "Lighting",
+    "RunService",
+    "TweenService",
+    "UserInputService",
+    "HttpService",
+    "SoundService",
+    "Debris",
+    "CollectionService",
+    "ContextActionService",
+    "GuiService",
+    "MarketplaceService",
+    "DataStoreService",
+    "MessagingService",
+    "MemoryStoreService",
+    "PathfindingService",
+    "PhysicsService",
+    "ProximityPromptService",
+    "ReplicatedFirst",
+    "Teams",
+    "TextService",
+    "TextChatService",
+    "TeleportService",
+    "ContentProvider",
+    "LocalizationService",
+    "PolicyService",
+    "VRService",
+    "BadgeService",
+    "GroupService",
+    "InsertService",
+    "AssetService",
+    "ChangeHistoryService",
+    "Selection",
+    "StudioService",
+    "ScriptEditorService",
+    "LogService",
+    "MaterialService",
+];
+
+const COMMON_CLASSES: &[&str] = &[
+    "Part",
+    "MeshPart",
+    "WedgePart",
+    "Model",
+    "Folder",
+    "Script",
+    "LocalScript",
+    "ModuleScript",
+    "ScreenGui",
+    "Frame",
+    "TextLabel",
+    "TextButton",
+    "TextBox",
+    "ImageLabel",
+    "ImageButton",
+    "ScrollingFrame",
+    "UIListLayout",
+    "UIGridLayout",
+    "UICorner",
+    "UIStroke",
+    "UIPadding",
+    "Sound",
+    "PointLight",
+    "SpotLight",
+    "SurfaceLight",
+    "Attachment",
+    "WeldConstraint",
+    "Motor6D",
+    "RemoteEvent",
+    "RemoteFunction",
+    "BindableEvent",
+    "BindableFunction",
+    "Humanoid",
+    "Animation",
+    "Animator",
+    "Highlight",
+    "ParticleEmitter",
+    "Beam",
+    "Trail",
+    "BillboardGui",
+    "SurfaceGui",
+    "ProximityPrompt",
+    "ClickDetector",
+    "Tool",
+    "SpawnLocation",
+    "Camera",
+    "BasePart",
+    "Instance",
+];
+
+const FALLBACK_ENUMS: &[&str] = &[
+    "Material",
+    "KeyCode",
+    "UserInputType",
+    "EasingStyle",
+    "EasingDirection",
+    "PartType",
+    "Font",
+    "TextXAlignment",
+    "TextYAlignment",
+    "RaycastFilterType",
+    "HumanoidStateType",
+];
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    const CFG: Cfg = Cfg {
+        enabled: true,
+        on_type: true,
+        show_plugin_methods: false,
+        acceptance: AcceptBehavior::InsertOnEnterReplaceOnTab,
+    };
+
+    fn complete_at(
+        src: &str,
+        dom: Option<&WeakDom>,
+        script_ref: Option<Ref>,
+        cfg: &Cfg,
+        manual: bool,
+    ) -> Option<(CompletionSpan, Vec<Item>)> {
+        let at = src.find('|').unwrap();
+        let clean = src.replacen('|', "", 1);
+        complete(&clean, at, dom, script_ref, &[], cfg, manual)
+    }
+
+    fn labels(res: &Option<(CompletionSpan, Vec<Item>)>) -> Vec<&str> {
+        res.as_ref()
+            .map(|(_, items)| items.iter().map(|i| i.label.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn keywords_globals_and_locals_complete() {
+        let src = "local myCounter = 1\nlocal function myHelper(myParam)\n\tmy|\nend";
+        let res = complete_at(src, None, None, &CFG, false);
+        let names = labels(&res);
+        assert!(names.contains(&"myCounter"), "{names:?}");
+        assert!(names.contains(&"myHelper"), "{names:?}");
+        assert!(names.contains(&"myParam"), "{names:?}");
+
+        // Keywords and globals.
+        let kw = complete_at("loc|", None, None, &CFG, false);
+        assert_eq!(labels(&kw)[0], "local");
+
+        let gl = complete_at("pr|", None, None, &CFG, false);
+        assert!(labels(&gl).contains(&"print"));
+        assert!(labels(&gl).contains(&"pairs"));
+    }
+
+    #[test]
+    fn no_autocomplete_in_comments_or_plain_strings() {
+        assert!(complete_at("-- loc|", None, None, &CFG, true).is_none());
+        assert!(complete_at("local s = \"loc|\"", None, None, &CFG, true).is_none());
+        assert!(complete_at("local n = 12.|", None, None, &CFG, true).is_none());
+    }
+
+    #[test]
+    fn dot_vs_colon_respects_properties_events_vs_methods() {
+        // Instance.new("Part") inferred as Part.
+        let dot_res = complete_at("local p = Instance.new(\"Part\")\np.|", None, None, &CFG, false);
+        let dot_items = &dot_res.as_ref().unwrap().1;
+        let dot_names: Vec<&str> = dot_items.iter().map(|i| i.label.as_str()).collect();
+        // Properties and events appear on `.`, methods do NOT.
+        assert!(dot_names.contains(&"Name"), "{dot_names:?}");
+        assert!(dot_names.contains(&"Parent"), "{dot_names:?}");
+        assert!(!dot_names.contains(&"Destroy"), "Method should not appear after `.`");
+        if api::get().is_some() {
+            assert!(dot_names.contains(&"Anchored"));
+            assert!(dot_names.contains(&"Touched"));
+            assert!(!dot_names.contains(&"FindFirstChild"));
+        }
+
+        let colon_res = complete_at("local p = Instance.new(\"Part\")\np:|", None, None, &CFG, false);
+        let colon_items = &colon_res.as_ref().unwrap().1;
+        let colon_names: Vec<&str> = colon_items.iter().map(|i| i.label.as_str()).collect();
+        // Methods appear on `:`, properties/events do NOT.
+        assert!(colon_names.contains(&"Destroy"), "{colon_names:?}");
+        assert!(colon_names.contains(&"FindFirstChild"), "{colon_names:?}");
+        assert!(!colon_names.contains(&"Anchored"), "Property should not appear after `:`");
+        assert!(!colon_names.contains(&"Touched"), "Event should not appear after `:`");
+    }
+
+    #[test]
+    fn get_service_inference_and_string_completion() {
+        // Inside `game:GetService("Tw|")` -> suggests TweenService.
+        let svc_str = complete_at("local ts = game:GetService(\"Tw|\")", None, None, &CFG, false);
+        let svc_names = labels(&svc_str);
+        assert_eq!(svc_names.first().copied(), Some("TweenService"), "{svc_names:?}");
+
+        // After `local ts = game:GetService("TweenService")`, `ts:` suggests TweenService methods!
+        let ts_colon = complete_at(
+            "local ts = game:GetService(\"TweenService\")\nts:Cre|",
+            None,
+            None,
+            &CFG,
+            false,
+        );
+        if api::get().is_some() {
+            let names = labels(&ts_colon);
+            assert_eq!(names.first().copied(), Some("Create"), "{names:?}");
+        }
+
+        // Inline chain `game:GetService("TweenService"):Cre|`.
+        let inline = complete_at("game:GetService(\"TweenService\"):Cre|", None, None, &CFG, false);
+        if api::get().is_some() {
+            assert_eq!(labels(&inline).first().copied(), Some("Create"));
+        }
+
+        // `game.` suggests services.
+        let game_dot = complete_at("game.Repl|", None, None, &CFG, false);
+        assert!(labels(&game_dot).contains(&"ReplicatedStorage"));
+    }
+
+    #[test]
+    fn instance_new_and_isa_string_completion() {
+        let new_str = complete_at("local p = Instance.new(\"Par|\")", None, None, &CFG, false);
+        let names = labels(&new_str);
+        assert_eq!(names.first().copied(), Some("Part"), "{names:?}");
+
+        let isa_str = complete_at("if x:IsA(\"BaseP|\")", None, None, &CFG, false);
+        let isa_names = labels(&isa_str);
+        assert_eq!(isa_names.first().copied(), Some("BasePart"), "{isa_names:?}");
+    }
+
+    #[test]
+    fn dom_children_and_script_parent_inference() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let part = dom.insert(ws, InstanceBuilder::new("Part").with_name("HeroPart"));
+        let script = dom.insert(part, InstanceBuilder::new("Script").with_name("Main"));
+
+        // `workspace.` suggests DOM child `HeroPart`.
+        let ws_dot = complete_at("workspace.Hero|", Some(&dom), Some(script), &CFG, false);
+        assert_eq!(labels(&ws_dot).first().copied(), Some("HeroPart"));
+
+        // `script.Parent.` resolves to `HeroPart` (class `Part`) and suggests `Main` + `Part` props.
+        let parent_dot = complete_at("script.Parent.Ma|", Some(&dom), Some(script), &CFG, false);
+        assert!(labels(&parent_dot).contains(&"Main"));
+        if api::get().is_some() {
+            let parent_anch = complete_at("script.Parent.Anch|", Some(&dom), Some(script), &CFG, false);
+            assert_eq!(labels(&parent_anch).first().copied(), Some("Anchored"));
+            // `script.Parent.Touched:` resolves Event -> RBXScriptSignal -> `:Connect`.
+            let sig = complete_at("script.Parent.Touched:Con|", Some(&dom), Some(script), &CFG, false);
+            assert_eq!(labels(&sig).first().copied(), Some("Connect"));
+        }
+    }
+
+    #[test]
+    fn stdlib_datatypes_and_enums() {
+        // Stdlib `math.`, `task.`, `string.`, `table.`
+        assert_eq!(labels(&complete_at("math.cl|", None, None, &CFG, false)).first().copied(), Some("clamp"));
+        assert_eq!(labels(&complete_at("task.sp|", None, None, &CFG, false)).first().copied(), Some("spawn"));
+        assert_eq!(labels(&complete_at("string.fo|", None, None, &CFG, false)).first().copied(), Some("format"));
+        assert_eq!(labels(&complete_at("table.ins|", None, None, &CFG, false)).first().copied(), Some("insert"));
+
+        // Datatype static constructors & instance properties/methods.
+        assert_eq!(labels(&complete_at("Vector3.n|", None, None, &CFG, false)).first().copied(), Some("new"));
+        assert_eq!(labels(&complete_at("Color3.fromR|", None, None, &CFG, false)).first().copied(), Some("fromRGB"));
+        let v_dot = complete_at("local v = Vector3.new(1, 2, 3)\nv.Mag|", None, None, &CFG, false);
+        assert_eq!(labels(&v_dot).first().copied(), Some("Magnitude"));
+        let v_colon = complete_at("local v = Vector3.new(1, 2, 3)\nv:Cr|", None, None, &CFG, false);
+        assert_eq!(labels(&v_colon).first().copied(), Some("Cross"));
+
+        // Property -> datatype inference (`part.Position.`).
+        let pos_dot = complete_at("local p = Instance.new(\"Part\")\np.Position.Mag|", None, None, &CFG, false);
+        assert_eq!(labels(&pos_dot).first().copied(), Some("Magnitude"));
+
+        // Luau type annotations (`local c: CFrame` and `local x: Vec|`).
+        let cf_dot = complete_at("local c: CFrame\nc.Look|", None, None, &CFG, false);
+        assert_eq!(labels(&cf_dot).first().copied(), Some("LookVector"));
+        let ann = complete_at("local x: Vec|", None, None, &CFG, false);
+        assert!(labels(&ann).contains(&"Vector3"));
+
+        // Enums (`Enum.` and `Enum.Material.`).
+        let enum_root = complete_at("Enum.Mat|", None, None, &CFG, false);
+        assert!(labels(&enum_root).contains(&"Material"));
+        if api::get().is_some() {
+            let enum_item = complete_at("Enum.Material.Neo|", None, None, &CFG, false);
+            assert_eq!(labels(&enum_item).first().copied(), Some("Neon"));
+        }
+    }
+
+    #[test]
+    fn user_table_fields_and_methods() {
+        let src = "local Player = {\n\tHealth = 100,\n}\nfunction Player:TakeDamage(amt)\nend\nPlayer.MaxHealth = 200\nPlayer.";
+        let dot = complete(src, src.len(), None, None, &[], &CFG, false);
+        let dot_names = labels(&dot);
+        assert!(dot_names.contains(&"Health"), "{dot_names:?}");
+        assert!(dot_names.contains(&"MaxHealth"), "{dot_names:?}");
+
+        let src_colon = "local Player = { Health = 100 }\nfunction Player:TakeDamage(amt)\nend\nPlayer:";
+        let col = complete(src_colon, src_colon.len(), None, None, &[], &CFG, false);
+        assert_eq!(labels(&col).first().copied(), Some("TakeDamage"));
+    }
+
+    #[test]
+    fn fuzzy_filtering_and_ranking() {
+        // CamelCase acronym matching: `ffc` matches `FindFirstChild`!
+        assert!(match_score("FindFirstChild", "ffc").is_some());
+        // Exact prefix beats case-insensitive prefix beats fuzzy subsequence.
+        let s_exact = match_score("Part", "Part").unwrap();
+        let s_prefix = match_score("ParticleEmitter", "Par").unwrap();
+        let s_ci = match_score("part", "Par").unwrap();
+        let s_fuzzy = match_score("ParentPart", "prt").unwrap();
+        assert!(s_exact > s_prefix);
+        assert!(s_prefix > s_ci);
+        assert!(s_ci > s_fuzzy);
+
+        let res = complete_at("local p = Instance.new(\"Part\")\np:ffc|", None, None, &CFG, false);
+        let names = labels(&res);
+        assert!(names.contains(&"FindFirstChild"), "{names:?}");
+    }
+
+    #[test]
+    fn plugin_security_setting_honored() {
+        let Some(api_db) = api::get() else { return };
+        // Find a known PluginSecurity method on an accessible class if present.
+        let plugin_method = api_db
+            .classes
+            .get("ChangeHistoryService")
+            .and_then(|c| {
+                c.members
+                    .iter()
+                    .find(|(_, m)| m.kind == ApiKind::Function && !m.hidden && m.security == "PluginSecurity")
+                    .map(|(n, _)| n.clone())
+            });
+        let Some(mname) = plugin_method else { return };
+
+        let src = format!("local chs = game:GetService(\"ChangeHistoryService\")\nchs:{mname}|");
+        let hidden = complete_at(&src, None, None, &CFG, false);
+        assert!(!labels(&hidden).contains(&mname.as_str()));
+
+        let shown_cfg = Cfg { show_plugin_methods: true, ..CFG };
+        let shown = complete_at(&src, None, None, &shown_cfg, false);
+        assert!(labels(&shown).contains(&mname.as_str()));
+    }
+
+    #[test]
+    fn apply_completion_insert_vs_replace_behavior() {
+        let item = Item::new("Baseplate", ItemKind::Instance, "Child");
+
+        // Mid-word caret: `workspace.Bas|ePart`
+        let src = "workspace.BasePart";
+        let span = CompletionSpan {
+            replace_start: 10,
+            cursor: 13,
+            word_end: 18,
+            prefix: "Bas".to_string(),
+        };
+
+        // InsertOnEnterReplaceOnTab (Studio default):
+        let mut t_enter = src.to_string();
+        let cur_enter = apply_completion(
+            &mut t_enter,
+            &span,
+            &item,
+            AcceptKey::Enter,
+            AcceptBehavior::InsertOnEnterReplaceOnTab,
+        );
+        assert_eq!(t_enter, "workspace.BaseplateePart");
+        assert_eq!(cur_enter, 19);
+
+        let mut t_tab = src.to_string();
+        let cur_tab = apply_completion(
+            &mut t_tab,
+            &span,
+            &item,
+            AcceptKey::Tab,
+            AcceptBehavior::InsertOnEnterReplaceOnTab,
+        );
+        assert_eq!(t_tab, "workspace.Baseplate");
+        assert_eq!(cur_tab, 19);
+
+        // ReplaceOnEnterInsertOnTab:
+        let mut t_re = src.to_string();
+        apply_completion(
+            &mut t_re,
+            &span,
+            &item,
+            AcceptKey::Enter,
+            AcceptBehavior::ReplaceOnEnterInsertOnTab,
+        );
+        assert_eq!(t_re, "workspace.Baseplate");
+
+        // Inside quotes: preserves closing quote.
+        let qsrc = "game:GetService(\"Tw\")";
+        let qspan = CompletionSpan {
+            replace_start: 17,
+            cursor: 19,
+            word_end: 19,
+            prefix: "Tw".to_string(),
+        };
+        let mut t_q = qsrc.to_string();
+        let cur_q = apply_completion(
+            &mut t_q,
+            &qspan,
+            &Item::new("TweenService", ItemKind::Service, "Service"),
+            AcceptKey::Enter,
+            AcceptBehavior::InsertOnEnterReplaceOnTab,
+        );
+        assert_eq!(t_q, "game:GetService(\"TweenService\")");
+        assert_eq!(cur_q, 29);
+    }
+
+    #[test]
+    fn keyboard_navigation_accept_escape_and_ctrl_space() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("ac_test");
+        let mut text = "loc".to_string();
+        let mut ac = State::default();
+
+        let key = |k: Key, m: egui::Modifiers| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        };
+
+        // Prime TextEditState with cursor at end.
+        let run_frame = |ctx: &egui::Context, text: &mut String, events: Vec<Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.add(egui::TextEdit::multiline(text).id(id).code_editor().lock_focus(true));
+            });
+            out.textures_delta.clear();
+        };
+        run_frame(&ctx, &mut text, vec![]);
+        let mut st = egui::TextEdit::load_state(&ctx, id).unwrap();
+        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(3))));
+        st.store(&ctx, id);
+
+        // Ctrl+Space triggers ManualTrigger and consumes space.
+        let input = egui::RawInput {
+            events: vec![key(Key::Space, egui::Modifiers::CTRL), Event::Text(" ".into())],
+            ..Default::default()
+        };
+        let mut act = KeyAction::None;
+        let mut out = ctx.run_ui(input, |ui| {
+            act = handle_keys(ui.ctx(), id, &mut text, &mut ac, &CFG, "\t", &mut None);
+            ui.add(egui::TextEdit::multiline(&mut text).id(id).code_editor().lock_focus(true));
+        });
+        out.textures_delta.clear();
+        assert_eq!(act, KeyAction::ManualTrigger);
+        assert_eq!(text, "loc"); // Space was NOT inserted!
+
+        // Populate popup.
+        ac.refresh(&text, text.len(), None, None, &[], &CFG, true);
+        assert!(ac.open);
+        assert_eq!(ac.selected_item().unwrap().label, "local");
+
+        // Down moves selection, Up moves back.
+        let input = egui::RawInput {
+            events: vec![key(Key::ArrowDown, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            act = handle_keys(ui.ctx(), id, &mut text, &mut ac, &CFG, "\t", &mut None);
+        });
+        out.textures_delta.clear();
+        assert_eq!(act, KeyAction::Navigated);
+        if ac.items.len() > 1 {
+            assert_eq!(ac.selected, 1);
+        }
+
+        let input = egui::RawInput {
+            events: vec![key(Key::ArrowUp, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            act = handle_keys(ui.ctx(), id, &mut text, &mut ac, &CFG, "\t", &mut None);
+        });
+        out.textures_delta.clear();
+        assert_eq!(ac.selected, 0);
+
+        // Tab accepts `local` and closes popup.
+        let input = egui::RawInput {
+            events: vec![key(Key::Tab, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            act = handle_keys(ui.ctx(), id, &mut text, &mut ac, &CFG, "\t", &mut None);
+            ui.add(egui::TextEdit::multiline(&mut text).id(id).code_editor().lock_focus(true));
+        });
+        out.textures_delta.clear();
+        assert_eq!(act, KeyAction::Accepted);
+        assert_eq!(text, "local");
+        assert!(!ac.open);
+
+        // Escape dismisses open popup.
+        ac.refresh(&text, text.len(), None, None, &[], &CFG, true);
+        assert!(ac.open);
+        let input = egui::RawInput {
+            events: vec![key(Key::Escape, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            act = handle_keys(ui.ctx(), id, &mut text, &mut ac, &CFG, "\t", &mut None);
+        });
+        out.textures_delta.clear();
+        assert_eq!(act, KeyAction::Dismissed);
+        assert!(!ac.open);
+    }
+
+    #[test]
+    fn plugin_items_and_chained_calls_and_popup_render_and_undo() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let hero = dom.insert(ws, InstanceBuilder::new("Part").with_name("HeroPart"));
+        let _child = dom.insert(hero, InstanceBuilder::new("Decal").with_name("FaceDecal"));
+
+        // `workspace:WaitForChild("HeroPart").` resolves to DOM Part + children.
+        let wait_dot = complete_at(
+            "local h = workspace:WaitForChild(\"HeroPart\")\nh.Face|",
+            Some(&dom),
+            None,
+            &CFG,
+            false,
+        );
+        assert_eq!(labels(&wait_dot).first().copied(), Some("FaceDecal"));
+
+        // `:Clone()` preserves class, `:FindFirstChildOfClass("Humanoid")` resolves Humanoid,
+        // `Touched:Connect(...)` resolves RBXScriptConnection.
+        if api::get().is_some() {
+            let cloned = complete_at(
+                "local p = Instance.new(\"Part\")\nlocal c = p:Clone()\nc.Anch|",
+                None,
+                None,
+                &CFG,
+                false,
+            );
+            assert_eq!(labels(&cloned).first().copied(), Some("Anchored"));
+
+            let hum = complete_at(
+                "local m = Instance.new(\"Model\")\nlocal h = m:FindFirstChildOfClass(\"Humanoid\")\nh.Walk|",
+                None,
+                None,
+                &CFG,
+                false,
+            );
+            assert!(labels(&hum).contains(&"WalkSpeed"));
+
+            let conn = complete_at(
+                "local p = Instance.new(\"Part\")\nlocal c = p.Touched:Connect(function() end)\nc:Dis|",
+                None,
+                None,
+                &CFG,
+                false,
+            );
+            assert_eq!(labels(&conn).first().copied(), Some("Disconnect"));
+        }
+
+        // Plugin autocomplete items merge into popup alongside built-ins.
+        let plugin = vec![("MyPluginMagic".to_string(), "MyPluginMagic".to_string())];
+        let merged = complete("MyPl", 4, None, None, &plugin, &CFG, false);
+        assert_eq!(labels(&merged).first().copied(), Some("MyPluginMagic"));
+
+        // Popup UI renders cleanly and Ctrl+Z undoes accepted completion.
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("ac_popup_undo_test");
+        let mut text = "loc".to_string();
+        let mut ac = State::default();
+        let font = FontId::monospace(13.0);
+        let colors = ThemeColors::default();
+        let key = |k: Key, m: egui::Modifiers| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        };
+
+        let step = |events: Vec<Event>, ac: &mut State, text: &mut String| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = handle_keys(ui.ctx(), id, text, ac, &CFG, "\t", &mut None);
+                let te = egui::TextEdit::multiline(text).id(id).code_editor().lock_focus(true).show(ui);
+                let caret = te
+                    .cursor_range
+                    .map(|c| te.galley.pos_from_cursor(c.primary).translate(te.galley_pos.to_vec2()));
+                if let Some(rect) = caret {
+                    paint_inline_ghost(ui.painter(), text, rect, ac, &font, &colors);
+                }
+                let _ = show_popup(ui.ctx(), id, caret, ac, &font, &colors);
+            });
+            out.textures_delta.clear();
+        };
+
+        step(vec![], &mut ac, &mut text);
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut st = egui::TextEdit::load_state(&ctx, id).unwrap();
+        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(3))));
+        st.store(&ctx, id);
+        step(vec![], &mut ac, &mut text);
+
+        ac.refresh(&text, 3, None, None, &[], &CFG, false);
+        assert!(ac.open);
+        step(vec![], &mut ac, &mut text);
+        assert!(ac.popup_rect.is_some());
+
+        // Accept with Enter -> `"local"`.
+        step(vec![key(Key::Enter, egui::Modifiers::NONE)], &mut ac, &mut text);
+        assert_eq!(text, "local");
+        assert!(!ac.open);
+
+        // Ctrl+Z restores `"loc"`.
+        step(vec![key(Key::Z, egui::Modifiers::COMMAND)], &mut ac, &mut text);
+        assert_eq!(text, "loc");
+    }
+
+    #[test]
+    fn canonical_method_beats_deprecated_alias_and_auto_inserts_parens() {
+        let mut canonical = Item::new("GetChildren", ItemKind::Method, "Method · Instance");
+        canonical.deprecated = false;
+        let mut deprecated = Item::new("getChildren", ItemKind::Method, "Method · Instance");
+        deprecated.deprecated = true;
+
+        let ranked = filter_and_rank(vec![deprecated, canonical], "get");
+        assert_eq!(ranked[0].label, "GetChildren");
+        assert_eq!(ranked[1].label, "getChildren");
+
+        // Zero-arg method places caret after `()`.
+        let mut src = "workspace:get".to_string();
+        let span = CompletionSpan {
+            replace_start: 10,
+            cursor: 13,
+            word_end: 13,
+            prefix: "get".into(),
+        };
+        let caret = apply_completion(&mut src, &span, &ranked[0], AcceptKey::Click, AcceptBehavior::Insert);
+        assert_eq!(src, "workspace:GetChildren()");
+        assert_eq!(caret, src.len());
+
+        // Arg-taking function places caret inside `(|)`.
+        let print_item = Item::new("print", ItemKind::Function, "print(...: any) -> ()");
+        let mut src2 = "pri".to_string();
+        let span2 = CompletionSpan {
+            replace_start: 0,
+            cursor: 3,
+            word_end: 3,
+            prefix: "pri".into(),
+        };
+        let caret2 = apply_completion(&mut src2, &span2, &print_item, AcceptKey::Click, AcceptBehavior::Insert);
+        assert_eq!(src2, "print()");
+        assert_eq!(caret2, "print(".len());
+
+        // Already followed by `(` does not duplicate parens.
+        let mut src3 = "pri(\"hi\")".to_string();
+        let caret3 = apply_completion(&mut src3, &span2, &print_item, AcceptKey::Click, AcceptBehavior::Insert);
+        assert_eq!(src3, "print(\"hi\")");
+        assert_eq!(caret3, "print".len());
+    }
+
+    #[test]
+    fn snippet_item_expands_with_indentation_and_tabstop_session() {
+        let mut item = Item::new("lfn", ItemKind::Snippet, "Declare a local function");
+        item.insert_text = "local function ${1:name}(${2:args})\n\t$0\nend".into();
+        assert_eq!(item.kind.badge(), "sn");
+
+        let mut text = "  lfn".to_string();
+        let span = CompletionSpan {
+            replace_start: 2,
+            cursor: 5,
+            word_end: 5,
+            prefix: "lfn".into(),
+        };
+        let (sel, sess) = apply_completion_with_snippet(
+            &mut text,
+            &span,
+            &item,
+            AcceptKey::Tab,
+            AcceptBehavior::Replace,
+            "  ",
+        );
+        assert_eq!(text, "  local function name(args)\n    \n  end");
+        assert_eq!(&text[sel.0..sel.1], "name");
+        let mut sess = sess.expect("snippet session must be active");
+        let (sel2, finished) = sess.advance().unwrap();
+        assert!(!finished);
+        assert_eq!(&text[sel2.0..sel2.1], "args");
+        let (_, finished2) = sess.advance().unwrap();
+        assert!(finished2);
+    }
+}
