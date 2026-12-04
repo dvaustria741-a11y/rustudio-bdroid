@@ -72,6 +72,8 @@ fn copy_text(ctx: &egui::Context, text: String) {
             return;
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::android_bridge::clipboard_set(&text);
     ctx.copy_text(text);
 }
 
