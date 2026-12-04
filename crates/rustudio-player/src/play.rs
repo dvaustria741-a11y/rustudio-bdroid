@@ -899,7 +899,7 @@ impl Game {
             sh.ui_nav_toggle_disabled = false;
             sh.fullscreen_req = None;
             sh.microprofiler_req = None;
-            sh.saved_quality = None;
+            sh.saved_quality = rustudio_core::rustudio_settings::default_play_quality();
         }
         rustudio_core::load_trace::mark("play: start asked");
         rustudio_core::log::reset_play_log_mirror();
@@ -1452,7 +1452,7 @@ impl Game {
             sh.ui_nav_toggle_disabled = false;
             sh.fullscreen_req = None;
             sh.microprofiler_req = None;
-            sh.saved_quality = None;
+            sh.saved_quality = rustudio_core::rustudio_settings::default_play_quality();
         }
         self.cam.basis = None;
         let Some(mut s) = self.play.take() else {

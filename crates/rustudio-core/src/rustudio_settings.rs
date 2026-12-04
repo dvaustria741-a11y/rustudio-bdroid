@@ -1121,7 +1121,23 @@ pub fn weak_gpu() -> bool {
 
 /// A Performance row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
+    // Android: Manual, always (not Automatic, even on a weak GPU).
+    #[cfg(target_os = "android")]
+    if key == "quality" {
+        return Some("manual");
+    }
     (key == "quality" && weak_gpu()).then_some("automatic")
+}
+
+/// The in-game graphics quality a play session starts with
+/// (`UserGameSettings.SavedQualityLevel`: 0 = Automatic, 1..=10 = Manual).
+/// Android starts at Manual 1, the lowest, which a script or the player can
+/// still change; elsewhere nothing is set, so the editor's own setting rules.
+pub fn default_play_quality() -> Option<u8> {
+    #[cfg(target_os = "android")]
+    return Some(1);
+    #[cfg(not(target_os = "android"))]
+    None
 }
 
 pub fn performance_choice(key: &str) -> usize {
