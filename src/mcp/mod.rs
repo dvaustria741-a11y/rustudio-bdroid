@@ -27,6 +27,8 @@ pub mod bridge;
 mod exec;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_apply;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod relay_client;
 pub mod server;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sessions;
@@ -287,6 +289,15 @@ pub struct Mcp {
     pub(crate) server: Option<Server>,
     #[cfg(not(target_arch = "wasm32"))]
     shared: Arc<Mutex<Shared>>,
+    /// The outbound link to a public relay, while it's on and the local server runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) relay: Option<relay_client::RelayClient>,
+    /// OAuth clients waiting for the person to approve them (via the relay).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) relay_auth: VecDeque<relay_client::PendingAuth>,
+    /// Why the relay can't start (a bad relay address).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub relay_error: Option<String>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) web: Option<web_transport::WebTransport>,
     #[cfg(target_arch = "wasm32")]
@@ -327,6 +338,12 @@ impl Default for Mcp {
             server: None,
             #[cfg(not(target_arch = "wasm32"))]
             shared: Arc::new(Mutex::new(Shared::default())),
+            #[cfg(not(target_arch = "wasm32"))]
+            relay: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            relay_auth: VecDeque::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            relay_error: None,
             #[cfg(target_arch = "wasm32")]
             web: None,
             #[cfg(target_arch = "wasm32")]
@@ -531,6 +548,52 @@ impl Mcp {
         if !want {
             self.error = None;
         }
+        self.sync_relay(ctx);
+    }
+
+    /// Keeps the outbound relay link in line with the settings: on while the
+    /// local server runs and the relay is switched on with a valid address.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_relay(&mut self, ctx: &egui::Context) {
+        self.relay_error = None;
+        let port = self.server.as_ref().map(|s| s.port);
+        let ws_url = if self.settings.relay_enabled && port.is_some() {
+            match relay_client::normalize_ws_url(&self.settings.relay_url) {
+                Ok(u) => Some(u),
+                Err(e) => {
+                    self.relay_error = Some(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let current = match (&self.relay, &ws_url, port) {
+            (Some(r), Some(ws), Some(p)) => r.matches(ws, &self.settings.session_id, p),
+            _ => false,
+        };
+        if !current && self.relay.is_some() {
+            self.relay = None;
+            self.relay_auth.clear();
+        }
+        if self.relay.is_none() {
+            if let (Some(ws_url), Some(local_port)) = (ws_url, port) {
+                let c = ctx.clone();
+                self.relay = Some(relay_client::RelayClient::start(
+                    relay_client::RelayConfig {
+                        ws_url,
+                        session_id: self.settings.session_id.clone(),
+                        token: self.settings.token.clone(),
+                        require_token: self.settings.require_token,
+                        local_port,
+                    },
+                    Arc::new(move || c.request_repaint()),
+                ));
+            }
+        }
+        if let Some(r) = &self.relay {
+            r.sync_settings(&self.settings.token, self.settings.require_token);
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -571,6 +634,8 @@ impl Mcp {
     fn stop_server(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.relay = None;
+            self.relay_auth.clear();
             self.server = None;
             self.shared.lock().unwrap().clients.clear();
         }
@@ -680,6 +745,18 @@ impl crate::app::Editor {
             if self.mcp.server.is_none() {
                 return;
             }
+            if let Some(r) = &self.mcp.relay {
+                for a in r.drain_auth_requests() {
+                    self.mcp.relay_auth.push_back(a);
+                }
+            }
+            while self.mcp.relay_auth.front().is_some_and(|a| a.asked.elapsed() > CONFIRM_TIMEOUT) {
+                if let Some(a) = self.mcp.relay_auth.pop_front() {
+                    if let Some(r) = &self.mcp.relay {
+                        r.send_auth_decision(&a.auth_id, false);
+                    }
+                }
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -742,6 +819,10 @@ impl crate::app::Editor {
         }
         #[cfg(target_arch = "wasm32")]
         if !self.mcp.auth_requests.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.mcp.relay_auth.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }

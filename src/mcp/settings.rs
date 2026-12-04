@@ -140,6 +140,12 @@ pub struct McpSettings {
     pub token: String,
     pub groups: Groups,
     pub confirm: Confirm,
+    /// Reach the local server from outside through a public MCP relay
+    /// (`scripts/mcp-relay-server.mjs`): the app dials out, the relay hands
+    /// out the link for an AI client's custom connector.
+    pub relay_enabled: bool,
+    /// The relay's address as typed (`https://my-relay.example.com`).
+    pub relay_url: String,
 }
 
 impl Default for McpSettings {
@@ -152,6 +158,8 @@ impl Default for McpSettings {
             token: String::new(),
             groups: Groups::default(),
             confirm: Confirm::Live,
+            relay_enabled: false,
+            relay_url: String::new(),
         }
     }
 }

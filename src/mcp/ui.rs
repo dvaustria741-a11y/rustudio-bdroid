@@ -162,16 +162,27 @@ impl Editor {
             let Some(port) = self.mcp.port() else {
                 return (theme::text_dim(), "Off", "Server is turned off".into());
             };
+            if !self.mcp.relay_auth.is_empty() {
+                let n = self.mcp.relay_auth.len();
+                return (theme::warn(), "Approval Needed", format!("{n} OAuth client(s) waiting for approval"));
+            }
             if !self.mcp.confirm.is_empty() {
                 let n = self.mcp.confirm.len();
                 return (theme::warn(), "Waiting for OK", format!("{n} call(s) waiting for your OK"));
             }
+            let relay = match self.mcp.relay.as_ref().map(|r| r.state()) {
+                Some(super::relay_client::RelayState::Connected) => " · relay on",
+                Some(super::relay_client::RelayState::Connecting) => " · relay connecting",
+                Some(super::relay_client::RelayState::Reconnecting { .. }) => " · relay reconnecting",
+                None if self.mcp.relay_error.is_some() => " · relay error",
+                None => "",
+            };
             let clients = self.mcp.clients();
             if clients.is_empty() {
-                (STUDIO_GREEN, "Listening", format!("Listening on 127.0.0.1:{port} · no clients yet"))
+                (STUDIO_GREEN, "Listening", format!("Listening on 127.0.0.1:{port} · no clients yet{relay}"))
             } else {
                 let names: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
-                (STUDIO_BLUE, "Active", format!("127.0.0.1:{port} · {} client(s): {}", clients.len(), names.join(", ")))
+                (STUDIO_BLUE, "Active", format!("127.0.0.1:{port} · {} client(s): {}{relay}", clients.len(), names.join(", ")))
             }
         }
     }
@@ -282,7 +293,6 @@ impl Editor {
 
     /// The Experience-Settings-style MCP dialog plus confirmation modals.
     pub fn mcp_windows(&mut self, ctx: &egui::Context) {
-        #[cfg(target_arch = "wasm32")]
         self.mcp_auth_ui(ctx);
         self.mcp_confirm_ui(ctx);
         if !self.mcp.panel_open {
@@ -681,6 +691,92 @@ impl Editor {
             });
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.add_space(12.0);
+            section_divider(ui);
+            ui.add_space(12.0);
+            section_heading(ui, "Remote access");
+            ui.add_space(8.0);
+            setting_row(ui, narrow, "Public relay", |ui| {
+                changed |= toggle_row(ui, &mut self.mcp.settings.relay_enabled, None);
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new("Lets an AI client in the cloud (a Custom Connector) reach this app through a relay you host.")
+                        .size(11.5)
+                        .color(theme::text_dim()),
+                );
+            });
+            ui.add_space(8.0);
+            setting_row(ui, narrow, "Relay URL", |ui| {
+                let edit = egui::TextEdit::singleline(&mut self.mcp.settings.relay_url)
+                    .hint_text("https://your-relay.example.com")
+                    .desired_width(f32::INFINITY);
+                if ui.add(edit).changed() {
+                    changed = true;
+                }
+            });
+            if self.mcp.settings.relay_enabled {
+                let status = if let Some(e) = &self.mcp.relay_error {
+                    (theme::error(), e.clone())
+                } else if let Some(r) = &self.mcp.relay {
+                    match r.state() {
+                        super::relay_client::RelayState::Connected => (STUDIO_GREEN, "Connected to the relay".to_string()),
+                        super::relay_client::RelayState::Connecting => (theme::warn(), "Connecting…".to_string()),
+                        super::relay_client::RelayState::Reconnecting { attempt, reason } => {
+                            (theme::warn(), format!("Reconnecting (#{attempt}): {reason}"))
+                        }
+                    }
+                } else {
+                    (theme::text_dim(), "Waiting for the MCP server to start".to_string())
+                };
+                ui.add_space(8.0);
+                setting_row(ui, narrow, "Relay status", |ui| {
+                    ui.label(RichText::new(status.1).size(12.5).color(status.0));
+                });
+                let link = self.mcp.relay.as_ref().and_then(|r| r.mcp_url());
+                if let Some(link) = link {
+                    ui.add_space(8.0);
+                    setting_row(ui, narrow, "Connector link", |ui| {
+                        mono_pill_box(ui, &link);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if secondary_small_btn(ui, "Copy URL").clicked() {
+                                copy_text(ui.ctx(), link.clone());
+                            }
+                            if secondary_small_btn(ui, "New URL")
+                                .on_hover_text("Rotates the session id; clients need the new link")
+                                .clicked()
+                            {
+                                self.mcp.settings.session_id = super::settings::new_session_id();
+                                changed = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Paste it into Claude as a Custom Connector. If it asks for a token, copy the Bearer Token below.")
+                                .size(11.5)
+                                .color(theme::text_dim()),
+                        );
+                    });
+                }
+                let paired = self.mcp.relay.as_ref().map(|r| r.oauth_clients()).unwrap_or_default();
+                if !paired.is_empty() {
+                    ui.add_space(8.0);
+                    setting_row(ui, narrow, "Paired clients", |ui| {
+                        let names: Vec<String> = paired.iter().map(|c| c.name.clone()).collect();
+                        ui.label(RichText::new(names.join(", ")).size(12.5).color(theme::text()));
+                        ui.add_space(4.0);
+                        if secondary_small_btn(ui, "Revoke all").clicked() {
+                            if let Some(r) = &self.mcp.relay {
+                                r.revoke_all();
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
         ui.add_space(12.0);
         section_divider(ui);
         ui.add_space(12.0);
@@ -722,6 +818,8 @@ impl Editor {
             ui.add_space(8.0);
             let msg = if cfg!(target_arch = "wasm32") {
                 "Token auth is off — anyone with the URL can control this tab."
+            } else if self.mcp.settings.relay_enabled {
+                "Token auth is off — anyone with the public relay link can control Rustudio."
             } else {
                 "Token auth is off — any local app can control Rustudio."
             };
@@ -937,10 +1035,15 @@ impl Editor {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    /// An OAuth client asks to connect (browser build: through the relay the
+    /// tab dials; native build: through the public relay link).
     fn mcp_auth_ui(&mut self, ctx: &egui::Context) {
-        let Some(req) = self.mcp.auth_requests.front().cloned() else { return };
-        let left = 120.0 - req.asked.elapsed().as_secs_f32();
+        #[cfg(target_arch = "wasm32")]
+        let front = self.mcp.auth_requests.front().map(|a| (a.client_name.clone(), a.client_id.clone(), a.asked));
+        #[cfg(not(target_arch = "wasm32"))]
+        let front = self.mcp.relay_auth.front().map(|a| (a.client_name.clone(), a.client_id.clone(), a.asked));
+        let Some((client_name, client_id, asked)) = front else { return };
+        let left = 120.0 - asked.elapsed().as_secs_f32();
         let mut decision = None;
         let max_w = (ctx.content_rect().width() - 24.0).clamp(260.0, 440.0);
         egui::Window::new("Authorize MCP Client")
@@ -956,10 +1059,10 @@ impl Editor {
                     .stroke(Stroke::new(1.0, theme::divider())),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new(format!("{} wants to connect via MCP (OAuth 2.1)", req.client_name)).size(14.5).strong().color(Color32::WHITE));
-                if !req.client_id.is_empty() {
+                ui.label(RichText::new(format!("{client_name} wants to connect via MCP (OAuth 2.1)")).size(14.5).strong().color(Color32::WHITE));
+                if !client_id.is_empty() {
                     ui.add_space(2.0);
-                    ui.label(RichText::new(format!("Client ID: {}", req.client_id)).size(11.5).color(theme::text_dim()));
+                    ui.label(RichText::new(format!("Client ID: {client_id}")).size(11.5).color(theme::text_dim()));
                 }
                 ui.add_space(8.0);
                 ui.label(
@@ -981,9 +1084,16 @@ impl Editor {
                 });
             });
         if let Some(approved) = decision {
+            #[cfg(target_arch = "wasm32")]
             if let Some(done) = self.mcp.auth_requests.pop_front() {
                 if let Some(w) = &self.mcp.web {
                     w.send_auth_decision(&done.auth_id, approved);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(done) = self.mcp.relay_auth.pop_front() {
+                if let Some(r) = &self.mcp.relay {
+                    r.send_auth_decision(&done.auth_id, approved);
                 }
             }
         }

@@ -361,6 +361,18 @@ pub struct Reply {
     pub initialized: Option<String>,
 }
 
+/// The name an `initialize` call's clientInfo gives the client: "name version".
+pub fn initialize_client_name(params: &J) -> String {
+    params
+        .pointer("/clientInfo/name")
+        .and_then(|n| n.as_str())
+        .map(|n| match params.pointer("/clientInfo/version").and_then(|v| v.as_str()) {
+            Some(v) => format!("{n} {v}"),
+            None => n.to_string(),
+        })
+        .unwrap_or_else(|| "client".into())
+}
+
 /// One JSON-RPC message: initialize, ping, tools/list, tools/call (through
 /// `call`), notifications.
 pub fn handle_message(msg: &J, info: &J, call: &mut dyn FnMut(&str, J) -> ToolResult) -> Reply {
@@ -380,14 +392,7 @@ pub fn handle_message(msg: &J, info: &J, call: &mut dyn FnMut(&str, J) -> ToolRe
         "initialize" => {
             let asked = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSIONS[0]);
             let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSIONS[0]);
-            let client = params
-                .pointer("/clientInfo/name")
-                .and_then(|n| n.as_str())
-                .map(|n| match params.pointer("/clientInfo/version").and_then(|v| v.as_str()) {
-                    Some(v) => format!("{n} {v}"),
-                    None => n.to_string(),
-                })
-                .unwrap_or_else(|| "client".into());
+            let client = initialize_client_name(&params);
             let mut r = ok(json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
