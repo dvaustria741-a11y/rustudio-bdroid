@@ -8,6 +8,7 @@
 //! and the Turnip GPU driver swap (see docs/ANDROID.md).
 
 mod assets;
+pub mod jni;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

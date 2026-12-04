@@ -4595,6 +4595,7 @@ dependencies = [
  "glam 0.30.10",
  "glob",
  "image",
+ "jni",
  "js-sys",
  "libc",
  "log",

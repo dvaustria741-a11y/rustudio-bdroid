@@ -176,6 +176,8 @@ pub fn clipboard_set(text: &str) {
     if let Ok(mut g) = LAST_CLIPBOARD.lock() {
         *g = text.to_string();
     }
+    #[cfg(target_os = "android")]
+    crate::android::jni::clipboard_set(text);
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -189,6 +191,10 @@ pub fn clipboard_set(text: &str) {
 }
 
 pub fn clipboard_get() -> Option<String> {
+    #[cfg(target_os = "android")]
+    if let Some(s) = crate::android::jni::clipboard_get() {
+        return Some(s);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         if let Some(win) = web_sys::window() {
@@ -238,7 +244,11 @@ pub fn open_url(url: &str) {
             let _ = win.open_with_url_and_target(url, "_blank");
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "android")]
+    if let Err(e) = crate::android::jni::open_url(url) {
+        log::warn!("open url failed: {e}");
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         let _ = url;
     }
