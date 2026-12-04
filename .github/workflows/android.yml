@@ -1,0 +1,123 @@
+name: Android
+
+# APK builds with xbuild (https://github.com/rust-mobile/xbuild):
+# `x build -p rustudio-android --platform android --arch <arm64|x64> --format apk`.
+# crates/rustudio-android is the cdylib NativeActivity loads; its
+# manifest.yaml becomes the AndroidManifest. Desktop CI (ci.yml) is untouched.
+
+on:
+  push:
+    branches: [android-support]
+    tags: ["android-v*"]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Build profile"
+        required: false
+        default: "release"
+        type: choice
+        options: [debug, release, both]
+      arch:
+        description: "CPU architecture"
+        required: false
+        default: "arm64"
+        type: choice
+        options: [arm64, x64, both]
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # xbuild at this commit (crates.io's 0.2.0 predates the manifest.yaml format).
+  XBUILD_REV: e67b501cbe0e9ca5436c223aa7ec0fe5e27544d1
+
+jobs:
+  apk:
+    name: APK ${{ matrix.arch }} ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(github.event.inputs.arch == 'x64' && '["x64"]' || github.event.inputs.arch == 'both' && '["arm64","x64"]' || '["arm64"]') }}
+        profile: ${{ fromJSON(github.event.inputs.profile == 'debug' && '["debug"]' || github.event.inputs.profile == 'both' && '["debug","release"]' || '["release"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-33"
+
+      - name: Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm pkg-config libasound2-dev zstd
+
+      - name: Cache cargo registry and the per-target build dir
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-${{ matrix.arch }}-${{ matrix.profile }}
+          workspaces: ". -> target/x/${{ matrix.profile }}/android/${{ matrix.arch }}/cargo"
+          cache-directories: |
+            ~/.cache/x
+
+      - name: Cache xbuild binary
+        id: xbuild-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/x
+          key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
+
+      - name: Install xbuild
+        if: steps.xbuild-cache.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
+
+      - name: x doctor
+        run: x doctor
+
+      - name: Build APK
+        env:
+          # Optional release key (PEM: private key + certificate). Without
+          # it xbuild signs with its debug key, which installs fine.
+          SIGNING_PEM: ${{ secrets.ANDROID_SIGNING_PEM }}
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.profile }}" = "release" ] && [ -n "${SIGNING_PEM:-}" ]; then
+            export X_PEM="$SIGNING_PEM"
+          fi
+          args=(build -p rustudio-android --platform android --arch "${{ matrix.arch }}" --format apk)
+          if [ "${{ matrix.profile }}" = "release" ]; then
+            args+=(--release)
+          fi
+          x "${args[@]}"
+          apk="target/x/${{ matrix.profile }}/android/rustudio-android.apk"
+          test -f "$apk"
+          mkdir -p dist
+          cp "$apk" "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk"
+          ls -l dist
+
+      - name: APK contents
+        run: unzip -l "dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk" | grep -E "lib/|assets/|AndroidManifest" || true
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk
+          path: dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk
+          if-no-files-found: error
+          retention-days: 14

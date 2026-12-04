@@ -7,6 +7,8 @@
 //! Tabs are modules; `scripts` is the Luau script profiler's tab, fed by
 //! `rustudio_engine::script_profiler` (the script lane's).
 
+#[cfg(target_os = "android")]
+extern crate rfd_android as rfd;
 pub mod prefs;
 pub mod scripts;
 pub mod theme;

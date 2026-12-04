@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web"]
+members = ["crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-android", "crates/rfd-android"]
 resolver = "2"
 
 [workspace.package]
@@ -43,7 +43,6 @@ glam = { version = "0.30", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 flate2 = "1"
-rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
@@ -74,6 +73,18 @@ ureq = "3"
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 zstd = "0.13"
 dirs = "6"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = "0.15"
+
+# Android: rfd 0.15 has no backend, so a stand-in with the same calls
+# (crates/rfd-android); eframe/winit need the NativeActivity glue, and logs
+# go to logcat.
+[target.'cfg(target_os = "android")'.dependencies]
+rfd-android = { path = "crates/rfd-android" }
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+android_logger = "0.15"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }

@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 /// The user's home folder ("." when it can't be found).
 pub fn home() -> PathBuf {
+    #[cfg(target_os = "android")]
+    return crate::android_dirs::files_dir();
     #[cfg(target_arch = "wasm32")]
     return PathBuf::from("/rustudio");
     #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -32,6 +34,8 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
 /// rustudio already put there (the content link, the Studio download) keep
 /// being found.
 pub fn data() -> PathBuf {
+    #[cfg(target_os = "android")]
+    return crate::android_dirs::data_dir();
     #[cfg(target_arch = "wasm32")]
     return home().join("data");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -42,6 +46,8 @@ pub fn data() -> PathBuf {
 
 /// Settings: `$XDG_CONFIG_HOME` or `~/.config` on Linux.
 pub fn config() -> PathBuf {
+    #[cfg(target_os = "android")]
+    return crate::android_dirs::config_dir();
     #[cfg(target_arch = "wasm32")]
     return home().join("config");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -52,6 +58,8 @@ pub fn config() -> PathBuf {
 
 /// State that outlives a run: `$XDG_STATE_HOME` or `~/.local/state` on Linux.
 pub fn state() -> PathBuf {
+    #[cfg(target_os = "android")]
+    return crate::android_dirs::state_dir();
     #[cfg(target_arch = "wasm32")]
     return home().join("state");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -62,6 +70,8 @@ pub fn state() -> PathBuf {
 
 /// Caches: `$XDG_CACHE_HOME` or `~/.cache` on Linux.
 pub fn cache() -> PathBuf {
+    #[cfg(target_os = "android")]
+    return crate::android_dirs::cache_dir();
     #[cfg(target_arch = "wasm32")]
     return home().join("cache");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -72,6 +82,8 @@ pub fn cache() -> PathBuf {
 
 /// Where screenshots go: `~/Pictures` on Linux, the Pictures folder elsewhere.
 pub fn pictures() -> PathBuf {
+    #[cfg(target_os = "android")]
+    return crate::android_dirs::pictures_dir();
     #[cfg(target_arch = "wasm32")]
     return home().join("pictures");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -114,6 +126,13 @@ pub fn windows_studio_install() -> Option<PathBuf> {
 /// `Contents/Resources`, in `../share/rustudio` (an install prefix), else the
 /// source tree it was built from (`cargo run`).
 pub fn resource(name: &str) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let p = crate::android_dirs::resource_dir().join(name);
+        if p.is_file() {
+            return p;
+        }
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|e| e.canonicalize().ok())
@@ -141,7 +160,7 @@ mod tests {
             assert_eq!(config(), lib.join("Application Support"));
             assert_eq!(state(), lib.join("Application Support"));
             assert_eq!(cache(), lib.join("Caches"));
-        } else if cfg!(unix) {
+        } else if cfg!(all(unix, not(target_os = "android"))) {
             assert_eq!(data(), home().join(".local/share"));
         }
     }

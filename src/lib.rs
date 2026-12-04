@@ -17,8 +17,13 @@
 //!
 //! `src/main.rs` is the GUI entry point and calls [`run`].
 
+// Android has no rfd backend: the stand-in answers to the same name.
+#[cfg(target_os = "android")]
+extern crate rfd_android as rfd;
 pub mod addons;
 pub mod android_bridge;
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod anim_editor;
 pub mod mobile_ui;
 pub mod command_bar;
@@ -1336,6 +1341,19 @@ pub fn run() -> eframe::Result<()> {
     // Files opened from Finder arrive as Apple Events, not argv.
     #[cfg(target_os = "macos")]
     macos::install_open_handler();
+    // Android: eframe's own loop, with the activity's handle (src/android).
+    #[cfg(target_os = "android")]
+    let r = {
+        let mut options = options;
+        options.android_app = android::app().cloned();
+        options.persistence_path = Some(android::files_dir().join("eframe.ron"));
+        eframe::run_native(
+            "rustudio",
+            options,
+            Box::new(move |cc: &eframe::CreationContext<'_>| Ok(Box::new(app::RustudioApp::new(cc, open, harness, demo)))),
+        )
+    };
+    #[cfg(not(target_os = "android"))]
     let r = native_loop::run(
         "rustudio",
         options,

@@ -142,6 +142,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
 
 [[package]]
+name = "android_log-sys"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84521a3cf562bc62942e294181d9eef17eb38ceb8c68677bc49f144e4c3d4f8d"
+
+[[package]]
+name = "android_logger"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbb4e440d04be07da1f1bf44fb4495ebd58669372fe0cffa6e48595ac5bd88a3"
+dependencies = [
+ "android_log-sys",
+ "env_filter",
+ "log",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1524,6 +1541,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "env_filter"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bf3c259d255ca70051b30e2e95b5446cdb8949ac4cd22c0d7fd634d89f568e2"
+dependencies = [
+ "log",
+ "regex",
 ]
 
 [[package]]
@@ -4366,6 +4393,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfd-android"
+version = "0.1.0"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4546,6 +4580,7 @@ dependencies = [
 name = "rustudio"
 version = "0.9.0"
 dependencies = [
+ "android_logger",
  "blake2",
  "blake3",
  "bytemuck",
@@ -4579,6 +4614,7 @@ dependencies = [
  "rbx_types",
  "rbx_xml",
  "rfd",
+ "rfd-android",
  "rodio",
  "rustc-hash 2.1.3",
  "rustudio-account",
@@ -4642,6 +4678,13 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "rustudio-android"
+version = "0.9.0"
+dependencies = [
+ "rustudio",
 ]
 
 [[package]]
@@ -4818,6 +4861,7 @@ dependencies = [
  "log",
  "pollster 0.4.0",
  "rfd",
+ "rfd-android",
  "rustudio-core",
  "rustudio-engine",
  "serde",

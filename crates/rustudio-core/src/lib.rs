@@ -30,6 +30,8 @@ pub mod load_trace;
 pub mod log;
 pub mod studio_content;
 pub mod studio_vfs;
+#[cfg(target_os = "android")]
+pub mod android_dirs;
 pub mod paths;
 pub mod platform;
 pub mod time;

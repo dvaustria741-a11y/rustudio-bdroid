@@ -3,3 +3,11 @@ rustflags = [
     '--cfg', 'getrandom_backend="wasm_js"',
     '-C', 'target-feature=+simd128,+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext',
 ]
+
+# Android: Luau's C++ links the NDK's static libc++, not libc++_shared.so.
+# A Luau error is a C++ exception; with libc++ and libc++abi static,
+# __cxa_throw, the unwinder and Luau's __register_frame are one library's.
+# (The `cc` crate and the vendored luau0-src read these.)
+[env]
+CXXSTDLIB_aarch64_linux_android = "c++_static"
+CXXSTDLIB_x86_64_linux_android = "c++_static"
