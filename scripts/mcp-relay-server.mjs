@@ -34,7 +34,7 @@ const relay = createMcpRelay({
 const maskPath = (p) => p.replace(/(\/__mcp\/)([A-Za-z0-9_-]{4})[A-Za-z0-9_-]*/, "$1$2…");
 function logRequest(req, res, urlPath) {
   const t0 = Date.now();
-  const hasAuth = Boolean(req.headers.authorization);
+  const hasAuth = Boolean(req.headers.authorization || req.headers["x-api-key"] || req.headers["api-key"] || req.headers["x-auth-token"]);
   const stamp = () => new Date().toISOString().slice(11, 19);
   const quiet = urlPath === "/healthz" || urlPath === "/favicon.ico" || urlPath === "/__mcp_oauth/status";
   const isMcp = urlPath.startsWith("/__mcp/");

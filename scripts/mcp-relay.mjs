@@ -1204,7 +1204,19 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
     }
 
     const session = sessions.get(sessionId);
-    const auth = session ? verifyAuth(session, req.headers.authorization) : { ok: false };
+    // Clients that cannot send "Authorization" (Claude's custom connector with a
+    // plain header instead of OAuth) may send the same token in one of these.
+    let credential = req.headers.authorization;
+    if (!credential) {
+      for (const name of ["x-api-key", "api-key", "x-auth-token"]) {
+        const v = req.headers[name];
+        if (typeof v === "string" && v.trim()) {
+          credential = `Bearer ${v.trim()}`;
+          break;
+        }
+      }
+    }
+    const auth = session ? verifyAuth(session, credential) : { ok: false };
     if (!session || !auth.ok) {
       // Return identical 401 whether the session exists or not (prevents session ID enumeration).
       authFailLimiter.hit(clientIp);
