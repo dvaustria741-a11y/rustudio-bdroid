@@ -82,12 +82,12 @@ const server = http.createServer(async (req, res) => {
     res.end();
     return;
   }
-  if (path === "/healthz" || path === "/") {
+  if (path === "/healthz" || (path === "/" && req.method === "GET")) {
     res.writeHead(200, { "Content-Type": "text/plain" });
     res.end("rustudio direct proxy ok\n");
     return;
   }
-  if (!(path === "/mcp" || path.startsWith("/mcp/") || path.startsWith("/__mcp/"))) {
+  if (!(path === "/" || path === "/mcp" || path.startsWith("/mcp/") || path.startsWith("/__mcp/"))) {
     res.writeHead(404, cors);
     res.end("not found\n");
     return;
