@@ -29,8 +29,23 @@ const relay = createMcpRelay({
   publicOrigin: process.env.MCP_PUBLIC_ORIGIN || undefined,
 });
 
+// One line per request so a failing connector can be traced from Termux.
+// Never logs tokens, headers or bodies; the session id is cut to 4 chars.
+const maskPath = (p) => p.replace(/(\/__mcp\/)([A-Za-z0-9_-]{4})[A-Za-z0-9_-]*/, "$1$2…");
+function logRequest(req, res, urlPath) {
+  const t0 = Date.now();
+  const hasAuth = Boolean(req.headers.authorization);
+  res.on("finish", () => {
+    if (urlPath === "/healthz" || urlPath === "/favicon.ico") return;
+    console.log(
+      `${new Date().toISOString().slice(11, 19)} ${req.method} ${maskPath(urlPath)} -> ${res.statusCode} (${Date.now() - t0} ms, auth header: ${hasAuth ? "yes" : "no"})`,
+    );
+  });
+}
+
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || "/").split("?")[0];
+  logRequest(req, res, urlPath);
   if (urlPath === "/healthz" || urlPath === "/") {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
     res.end("rustudio mcp relay ok\n");
