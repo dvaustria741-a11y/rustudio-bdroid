@@ -709,12 +709,34 @@ impl Editor {
             });
             ui.add_space(8.0);
             setting_row(ui, narrow, "Relay URL", |ui| {
-                let edit = egui::TextEdit::singleline(&mut self.mcp.settings.relay_url)
-                    .hint_text("https://your-relay.example.com")
-                    .desired_width(f32::INFINITY);
-                if ui.add(edit).changed() {
-                    changed = true;
-                }
+                // Touch builds have no Ctrl+V and the egui box gets no
+                // long-press paste, so Paste and Clear sit beside it.
+                let touch = cfg!(any(target_os = "android", target_arch = "wasm32"));
+                ui.horizontal(|ui| {
+                    let buttons_w = if touch { 120.0 } else { 0.0 };
+                    let edit = egui::TextEdit::singleline(&mut self.mcp.settings.relay_url)
+                        .hint_text("https://your-relay.example.com")
+                        .margin(Vec2::new(8.0, 6.0))
+                        .desired_width((ui.available_width() - buttons_w).max(120.0));
+                    if ui.add(edit).changed() {
+                        changed = true;
+                    }
+                    if touch {
+                        if secondary_small_btn(ui, "Paste").clicked() {
+                            if let Some(clip) = crate::android_bridge::clipboard_get() {
+                                let clip = clip.trim();
+                                if !clip.is_empty() && clip != self.mcp.settings.relay_url {
+                                    self.mcp.settings.relay_url = clip.to_string();
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if secondary_small_btn(ui, "Clear").clicked() && !self.mcp.settings.relay_url.is_empty() {
+                            self.mcp.settings.relay_url.clear();
+                            changed = true;
+                        }
+                    }
+                });
             });
             if self.mcp.settings.relay_enabled {
                 let status = if let Some(e) = &self.mcp.relay_error {
