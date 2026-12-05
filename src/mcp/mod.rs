@@ -25,6 +25,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 mod exec;
+pub mod guide;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_apply;
 #[cfg(not(target_arch = "wasm32"))]

@@ -34,10 +34,16 @@ pub enum Tab {
     Permissions,
     Connect,
     Activity,
+    /// Step by step phone setup (Android build only).
+    #[allow(dead_code)]
+    Guide,
 }
 
 impl Tab {
+    #[cfg(not(target_os = "android"))]
     pub const ALL: [Tab; 4] = [Tab::Settings, Tab::Permissions, Tab::Connect, Tab::Activity];
+    #[cfg(target_os = "android")]
+    pub const ALL: [Tab; 5] = [Tab::Settings, Tab::Permissions, Tab::Connect, Tab::Guide, Tab::Activity];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -45,6 +51,7 @@ impl Tab {
             Tab::Permissions => "Permissions",
             Tab::Connect => "Connect",
             Tab::Activity => "Activity",
+            Tab::Guide => "Android Guide",
         }
     }
 
@@ -54,6 +61,7 @@ impl Tab {
             Tab::Permissions => "shield",
             Tab::Connect => "plug",
             Tab::Activity => "terminal",
+            Tab::Guide => "sparkles",
         }
     }
 }
@@ -608,6 +616,43 @@ impl Editor {
             Tab::Permissions => self.mcp_permissions_ui(ui, narrow),
             Tab::Connect => self.mcp_connect_ui(ui),
             Tab::Activity => self.mcp_activity_ui(ui),
+            Tab::Guide => self.mcp_guide_ui(ui),
+        }
+    }
+
+    fn mcp_guide_ui(&mut self, ui: &mut egui::Ui) {
+        let port = self.mcp.port().unwrap_or(self.mcp.settings.port);
+        let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
+        ui.add(
+            egui::Label::new(
+                RichText::new("Connect Claude to Rustudio from this phone. Follow the steps in order. Every command has a Copy button and already holds your port and token.")
+                    .size(12.5)
+                    .color(theme::text()),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        warning_banner(ui, "The token gives full control of Rustudio. Never share it or post it in screenshots. Rotate it in General when you are done.");
+        ui.add_space(12.0);
+        for (i, step) in super::guide::steps(port, token).iter().enumerate() {
+            section_heading(ui, &format!("{}. {}", i + 1, step.title));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(step.body).size(12.0).color(theme::text_dim())).wrap());
+            if let Some(cmd) = &step.command {
+                ui.add_space(6.0);
+                snippet_card(ui, "Copy this", cmd, 2);
+            }
+            ui.add_space(14.0);
+        }
+        section_heading(ui, "Problems and fixes");
+        ui.add_space(6.0);
+        for (problem, fix) in super::guide::FIXES {
+            card_frame(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(*problem).size(12.5).strong().color(Color32::WHITE)).wrap());
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(*fix).size(12.0).color(theme::text_dim())).wrap());
+            });
+            ui.add_space(6.0);
         }
     }
 
