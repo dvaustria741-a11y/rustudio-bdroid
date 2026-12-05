@@ -132,6 +132,7 @@ const server = http.createServer(async (req, res) => {
     },
   );
   up.on("error", (e) => {
+    console.log(`${stamp()} ${label} upstream error: ${e.code || e.message}`);
     if (!res.headersSent) {
       res.writeHead(502, { "Content-Type": "application/json", ...cors });
       res.end(JSON.stringify({ error: `local MCP server unreachable on 127.0.0.1:${LOCAL_PORT}: ${e.message}` }));
