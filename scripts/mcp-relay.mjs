@@ -1274,6 +1274,12 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
       return true;
     }
 
+    // One short line per call so a connector that stops after "initialize" can be
+    // traced. Names only: no arguments, no tokens, no tool output.
+    const rpcLabel = `${msg.method || "(reply)"}${msg.method === "tools/call" ? ` ${String(msg.params?.name || "").slice(0, 40)}` : ""}`;
+    console.log(
+      `  rpc ${rpcLabel} id=${JSON.stringify(msg.id ?? null)} ver=${msg.params?.protocolVersion || "-"} hdr-ver=${req.headers["mcp-protocol-version"] || "-"} sid=${req.headers["mcp-session-id"] ? "yes" : "no"} accept=${String(req.headers.accept || "-").slice(0, 50)}`,
+    );
     const mcpSid = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"] : null;
     let clientName = auth.clientName || "client";
     if (mcpSid && session.mcpClients.has(mcpSid)) {
@@ -1322,6 +1328,11 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
 
     try {
       const reply = await dispatchToTab(session, msg, clientName);
+      {
+        const r = reply.response;
+        const what = r == null ? "none" : r.error ? `error ${r.error.code} ${String(r.error.message).slice(0, 80)}` : `ok keys=${Object.keys(r.result || {}).join(",")}${r.result?.protocolVersion ? ` ver=${r.result.protocolVersion}` : ""}${Array.isArray(r.result?.tools) ? ` tools=${r.result.tools.length}` : ""}`;
+        console.log(`  rpc ${rpcLabel} answered: ${what}`);
+      }
       cleanupSse();
       if (res.writableEnded) return true;
 
