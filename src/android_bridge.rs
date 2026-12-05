@@ -323,3 +323,125 @@ pub fn detect_mobile_browser() -> bool {
     }
     false
 }
+
+/// What the on-screen Copy / Paste / Select all buttons ask the focused text
+/// field to do on the next frame (Android has no Ctrl+C / Ctrl+V).
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TextAction {
+    Paste(String),
+    Copy,
+    SelectAll,
+}
+
+#[cfg(target_os = "android")]
+static TEXT_ACTION: Mutex<Option<TextAction>> = Mutex::new(None);
+/// The last text field that had keyboard focus, and when.
+#[cfg(target_os = "android")]
+static LAST_TEXT_FOCUS: Mutex<Option<(egui::Id, std::time::Instant)>> = Mutex::new(None);
+/// How long the buttons stay after the field loses focus (tapping a button
+/// takes focus away from the field first).
+#[cfg(target_os = "android")]
+const TEXT_BUTTONS_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Every `ctx.copy_text(..)` in the editor ends up here, so each Copy button
+/// reaches the system clipboard without its own bridge call. Call once per
+/// frame, after the UI was built.
+pub fn forward_copies(ctx: &egui::Context) {
+    #[cfg(target_os = "android")]
+    {
+        let copied: Vec<String> = ctx.output(|o| {
+            o.commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        if let Some(last) = copied.last() {
+            clipboard_set(last);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = ctx;
+}
+
+/// Before the frame: runs a queued Copy / Paste / Select all on the text
+/// field the person was in.
+pub fn apply_text_action(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    #[cfg(target_os = "android")]
+    {
+        let Some(action) = TEXT_ACTION.lock().ok().and_then(|mut g| g.take()) else { return };
+        let target = LAST_TEXT_FOCUS.lock().ok().and_then(|g| *g).map(|(id, _)| id);
+        let Some(id) = target else { return };
+        ctx.memory_mut(|m| m.request_focus(id));
+        match action {
+            TextAction::Paste(text) => raw.events.push(egui::Event::Paste(text)),
+            TextAction::Copy => raw.events.push(egui::Event::Copy),
+            TextAction::SelectAll => raw.events.push(egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: Some(egui::Key::A),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (ctx, raw);
+}
+
+/// A small Select all / Copy / Paste strip at the top of the screen while a
+/// text field is being edited. Call once per frame, after the UI was built.
+pub fn text_edit_buttons(ctx: &egui::Context) {
+    #[cfg(target_os = "android")]
+    {
+        let now = std::time::Instant::now();
+        if ctx.egui_wants_keyboard_input() {
+            if let (Some(id), Ok(mut g)) = (ctx.memory(|m| m.focused()), LAST_TEXT_FOCUS.lock()) {
+                *g = Some((id, now));
+            }
+        }
+        let show = LAST_TEXT_FOCUS.lock().ok().and_then(|g| *g).is_some_and(|(_, t)| now.duration_since(t) < TEXT_BUTTONS_GRACE);
+        if !show {
+            return;
+        }
+        let mut action = None;
+        egui::Area::new(egui::Id::new("android_text_buttons"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 6.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Select all").clicked() {
+                            action = Some(TextAction::SelectAll);
+                        }
+                        if ui.button("Copy").clicked() {
+                            action = Some(TextAction::Copy);
+                        }
+                        if ui.button("Paste").clicked() {
+                            match clipboard_get() {
+                                Some(text) => action = Some(TextAction::Paste(text)),
+                                None => log::warn!("paste: the clipboard has no text (or this window lacks focus)"),
+                            }
+                        }
+                    });
+                });
+            });
+        if let Some(a) = action {
+            if let Ok(mut g) = TEXT_ACTION.lock() {
+                *g = Some(a);
+            }
+            // Keep the buttons up for another round of taps.
+            if let Ok(mut g) = LAST_TEXT_FOCUS.lock() {
+                if let Some((id, _)) = *g {
+                    *g = Some((id, now));
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = ctx;
+}

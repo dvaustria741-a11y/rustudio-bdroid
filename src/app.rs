@@ -3524,6 +3524,7 @@ impl eframe::App for RustudioApp {
         // when no text widget wants keyboard input so editor Paste / Paste Into
         // shortcuts still fire.
         self.ed.pending_paste_into = false;
+        crate::android_bridge::apply_text_action(ctx, raw);
         if let Some(shift) = crate::os_clipboard::take_pending_paste_key() {
             if !ctx.egui_wants_keyboard_input()
                 && !self.ed.gui_gizmo.is_editing_text()
@@ -3571,6 +3572,8 @@ impl eframe::App for RustudioApp {
             self.egui_ctx = Some(ui.ctx().clone());
         }
         self.frame(ui);
+        crate::android_bridge::text_edit_buttons(ui.ctx());
+        crate::android_bridge::forward_copies(ui.ctx());
     }
 }
 
