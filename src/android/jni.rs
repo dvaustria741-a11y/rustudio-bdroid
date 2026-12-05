@@ -1,6 +1,6 @@
 //! The Java side of the few device services the editor needs, through JNI
 //! (the `jni` crate on the JavaVM android-activity registered): the system
-//! clipboard and opening a link in the browser. Calls run on whichever
+//! clipboard, opening a link in the browser and hiding the system bars. Calls run on whichever
 //! thread asks (attached if it wasn't); a Java exception comes back as an
 //! `Err`, never as a crash.
 
@@ -160,4 +160,33 @@ pub fn clipboard_get() -> Option<String> {
             None
         }
     }
+}
+
+// View.SYSTEM_UI_FLAG_*: LAYOUT_STABLE | LAYOUT_HIDE_NAVIGATION |
+// LAYOUT_FULLSCREEN | HIDE_NAVIGATION | FULLSCREEN | IMMERSIVE_STICKY.
+const IMMERSIVE_FLAGS: i32 = 0x0100 | 0x0200 | 0x0400 | 0x0002 | 0x0004 | 0x1000;
+
+/// Hides the status and navigation bars (sticky immersive): a swipe from the
+/// screen edge shows them for a moment and they hide again. Must run on the
+/// Java main thread; see [`apply_immersive`].
+fn set_immersive() -> Result<()> {
+    with_activity(|env, activity| {
+        let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?.l()?;
+        let decor = env.call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?.l()?;
+        let now = env.call_method(&decor, jni_str!("getSystemUiVisibility"), jni_sig!("()I"), &[])?.i()?;
+        if now & IMMERSIVE_FLAGS != IMMERSIVE_FLAGS {
+            env.call_method(&decor, jni_str!("setSystemUiVisibility"), jni_sig!("(I)V"), &[JValue::Int(IMMERSIVE_FLAGS)])?;
+        }
+        Ok(())
+    })
+}
+
+/// Asks the Java main thread to hide the system bars. Safe to call often.
+pub fn apply_immersive() {
+    let Some(app) = super::app() else { return };
+    app.run_on_java_main_thread(Box::new(|| {
+        if let Err(e) = set_immersive() {
+            log::warn!("immersive: {e}");
+        }
+    }));
 }

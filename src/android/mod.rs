@@ -68,6 +68,12 @@ pub fn run(app: AndroidApp) {
     if let Err(e) = assets::unpack(&app) {
         log::error!("assets: {e}");
     }
+    // Android shows the bars again after a keyboard, a dialog or coming back
+    // from another app, so the request is repeated.
+    std::thread::spawn(|| loop {
+        self::jni::apply_immersive();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    });
     if let Err(e) = crate::run() {
         log::error!("rustudio: the editor's loop ended with an error: {e}");
         std::process::exit(2);
