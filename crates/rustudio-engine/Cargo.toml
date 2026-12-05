@@ -44,7 +44,7 @@ mlua = { version = "0.12", features = ["luau", "luau-jit"] }
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
 ureq = "3"
 # HttpService:CreateWebStreamClient (WebSocket type).
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 # audio / audio_capture / audio_dsp.
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 libc = "0.2"
