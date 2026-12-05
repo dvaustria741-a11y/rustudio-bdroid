@@ -35,11 +35,25 @@ const maskPath = (p) => p.replace(/(\/__mcp\/)([A-Za-z0-9_-]{4})[A-Za-z0-9_-]*/,
 function logRequest(req, res, urlPath) {
   const t0 = Date.now();
   const hasAuth = Boolean(req.headers.authorization);
+  const stamp = () => new Date().toISOString().slice(11, 19);
+  const quiet = urlPath === "/healthz" || urlPath === "/favicon.ico" || urlPath === "/__mcp_oauth/status";
+  const isMcp = urlPath.startsWith("/__mcp/");
+  const label = `${req.method} ${maskPath(urlPath)}`;
+  if (isMcp && !quiet) {
+    const ua = String(req.headers["user-agent"] || "-").slice(0, 40);
+    console.log(`${stamp()} ${label} <- in (auth header: ${hasAuth ? "yes" : "no"}, ua: ${ua})`);
+  }
+  let done = false;
   res.on("finish", () => {
-    if (urlPath === "/healthz" || urlPath === "/favicon.ico") return;
+    done = true;
+    if (quiet) return;
     console.log(
-      `${new Date().toISOString().slice(11, 19)} ${req.method} ${maskPath(urlPath)} -> ${res.statusCode} (${Date.now() - t0} ms, auth header: ${hasAuth ? "yes" : "no"})`,
+      `${stamp()} ${label} -> ${res.statusCode} (${Date.now() - t0} ms, auth header: ${hasAuth ? "yes" : "no"})`,
     );
+  });
+  res.on("close", () => {
+    if (done || quiet) return;
+    console.log(`${stamp()} ${label} -> closed before answer (${Date.now() - t0} ms)`);
   });
 }
 
